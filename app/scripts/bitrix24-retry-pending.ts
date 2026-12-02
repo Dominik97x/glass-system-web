@@ -9,7 +9,23 @@ async function main(): Promise<void> {
 
   if (process.argv.includes("--dry-run")) {
     const store = new CalculatorInquiryBitrix24SyncStore();
-    const ids = await store.findRetryableIds(limit);
+    const ids = await store.findRetryableIds(limit, {
+      allowHistoricalPreview: true,
+    });
+
+    const staleIds = await store.findStaleProcessingIds(limit);
+
+    console.log(
+      "Retry cutoff:",
+      process.env.BITRIX24_RETRY_NOT_BEFORE ||
+        "NOT CONFIGURED - historical preview only"
+    );
+
+    console.log("Stale processing:", staleIds.length);
+
+    for (const id of staleIds) {
+      console.log("- REVIEW REQUIRED:", id);
+    }
 
     console.log("Tryb podglądu — baza i Bitrix24 nie zostaną zmienione.");
     console.log(`Do ponowienia: ${ids.length}`);

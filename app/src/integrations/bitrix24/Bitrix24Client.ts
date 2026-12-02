@@ -58,13 +58,17 @@ export class Bitrix24Client {
 
     let lastError: unknown;
 
-    for (let attempt = 0; attempt <= this.config.retryCount; attempt += 1) {
+    const retryCount = isRetryableReadMethod(method)
+      ? this.config.retryCount
+      : 0;
+
+    for (let attempt = 0; attempt <= retryCount; attempt += 1) {
       try {
         return await this.callOnce<TResult>(method, payload);
       } catch (error) {
         lastError = error;
 
-        if (attempt >= this.config.retryCount || !isRetryableError(error)) {
+        if (attempt >= retryCount || !isRetryableError(error)) {
           throw error;
         }
 
@@ -183,6 +187,17 @@ function parseJsonResponse(rawBody: string): unknown {
       false
     );
   }
+}
+
+function isRetryableReadMethod(method: string): boolean {
+  const normalized = method.toLowerCase();
+
+  return (
+    normalized === "crm.duplicate.findbycomm" ||
+    normalized.endsWith(".get") ||
+    normalized.endsWith(".list") ||
+    normalized.endsWith(".fields")
+  );
 }
 
 function isRetryableError(error: unknown): boolean {

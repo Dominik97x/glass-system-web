@@ -21,16 +21,16 @@ export class CalculatorInquiryBitrix24SyncStore {
             bitrix24_error = null,
             bitrix24_next_retry_at = null
           where id = $1
+            and bitrix24_sync_status in ('pending', 'failed')
             and (
-              bitrix24_sync_status in ('pending', 'failed')
-              or (
-                bitrix24_sync_status = 'processing'
-                and bitrix24_sync_started_at < now() - make_interval(mins => $2::int)
-              )
+              bitrix24_next_retry_at is null
+              or bitrix24_next_retry_at <= now()
             )
+            and coalesce(bitrix24_error, '')
+              not like 'MANUAL_REVIEW_REQUIRED:%'
           returning *
         `,
-        [id, PROCESSING_STALE_AFTER_MINUTES]
+        [id]
       )
     );
 
@@ -77,6 +77,7 @@ export class CalculatorInquiryBitrix24SyncStore {
             bitrix24_sync_started_at = null,
             bitrix24_next_retry_at = $3
           where id = $1
+            and bitrix24_sync_status = 'processing'
         `,
         [id, errorMessage.slice(0, 4000), nextRetryAt]
       )
@@ -94,6 +95,9 @@ export class CalculatorInquiryBitrix24SyncStore {
             bitrix24_sync_started_at = null,
             bitrix24_next_retry_at = null
           where id = $1
+            and bitrix24_sync_status in ('pending', 'failed')
+            and coalesce(bitrix24_error, '')
+              not like 'MANUAL_REVIEW_REQUIRED:%'
         `,
         [id]
       )
@@ -102,22 +106,76 @@ export class CalculatorInquiryBitrix24SyncStore {
     return (result.rowCount ?? 0) > 0;
   }
 
-  async findRetryableIds(limit: number): Promise<string[]> {
-    const result = await runCalculatorInquiryDatabaseOperation((pool) =>
-      pool.query<{ id: string }>(
-        `
-          select id
-          from calculator_inquiries
-          where bitrix24_sync_status in ('pending', 'failed')
-            and (
-              bitrix24_next_retry_at is null
-              or bitrix24_next_retry_at <= now()
-            )
-          order by received_at asc
-          limit $1
-        `,
-        [limit]
-      )
+  async findRetryableIds(
+    limit: number,
+    options: { allowHistoricalPreview?: boolean } = {}
+  ): Promise<string[]> {
+    const rawCutoff =
+      process.env.BITRIX24_RETRY_NOT_BEFORE?.trim();
+
+    if (!rawCutoff && !options.allowHistoricalPreview) {
+      throw new Error("BITRIX24_RETRY_NOT_BEFORE_REQUIRED");
+    }
+
+    let cutoff: string | null = null;
+
+    if (rawCutoff) {
+      const parsed = new Date(rawCutoff);
+
+      if (!Number.isFinite(parsed.getTime())) {
+        throw new Error("INVALID_BITRIX24_RETRY_NOT_BEFORE");
+      }
+
+      cutoff = parsed.toISOString();
+    }
+
+    const result = await runCalculatorInquiryDatabaseOperation(
+      (pool) =>
+        pool.query<{ id: string }>(
+          `
+            select id
+            from calculator_inquiries
+            where bitrix24_sync_status in ('pending', 'failed')
+              and (
+                bitrix24_next_retry_at is null
+                or bitrix24_next_retry_at <= now()
+              )
+              and coalesce(bitrix24_error, '')
+                not like 'MANUAL_REVIEW_REQUIRED:%'
+              and (
+                $2::timestamptz is null
+                or received_at >= $2::timestamptz
+              )
+            order by received_at asc
+            limit $1
+          `,
+          [limit, cutoff]
+        )
+    );
+
+    return result.rows.map((row) => row.id);
+  }
+
+  async findStaleProcessingIds(
+    limit: number
+  ): Promise<string[]> {
+    const result = await runCalculatorInquiryDatabaseOperation(
+      (pool) =>
+        pool.query<{ id: string }>(
+          `
+            select id
+            from calculator_inquiries
+            where bitrix24_sync_status = 'processing'
+              and (
+                bitrix24_sync_started_at is null
+                or bitrix24_sync_started_at <
+                  now() - make_interval(mins => $2::int)
+              )
+            order by received_at asc
+            limit $1
+          `,
+          [limit, PROCESSING_STALE_AFTER_MINUTES]
+        )
     );
 
     return result.rows.map((row) => row.id);

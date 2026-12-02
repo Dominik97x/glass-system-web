@@ -130,24 +130,56 @@ export class CalculatorInquiryBitrix24SyncService {
 
     let metadata: Bitrix24RuntimeMetadata | undefined;
     let dealId: number | undefined;
+    let crmWriteAttempted = false;
+    let databaseSuccessStarted = false;
+
+    const onCrmWrite = () => {
+      crmWriteAttempted = true;
+    };
 
     try {
       metadata = await this.metadataResolver.resolve();
-      const contactId = await this.ensureContact(inquiry, metadata);
-      dealId = await this.ensureDeal(inquiry, contactId, metadata);
+      await this.assertNoExistingDeal(inquiry.id);
+
+      const contactId = await this.ensureContact(
+        inquiry, metadata, onCrmWrite
+      );
+
+      dealId = await this.ensureDeal(
+        inquiry, contactId, metadata, onCrmWrite
+      );
       await this.clearDealCloseDateSafely(dealId);
       await this.setProductRows(inquiry, dealId, metadata.measureCode);
       await this.markDealAsSynced(dealId, metadata);
+      databaseSuccessStarted = true;
       await this.store.markSuccess(inquiry.id, contactId, dealId);
 
       return { status: "synced", contactId, dealId };
     } catch (error) {
-      const message = sanitizeError(error);
+      const originalMessage = sanitizeError(error);
+
+      const requiresManualReview =
+        crmWriteAttempted ||
+        originalMessage.startsWith("MANUAL_REVIEW_REQUIRED:") ||
+        originalMessage.startsWith("PROTECTED_") ||
+        originalMessage.startsWith("INVALID_PROTECTED_CONTACT_IDS") ||
+        originalMessage.startsWith("CONTACT_VERIFICATION_FAILED") ||
+        originalMessage.startsWith("E-mail i telefon klienta");
+
+      const message =
+        requiresManualReview &&
+        !originalMessage.startsWith("MANUAL_REVIEW_REQUIRED:")
+          ? "MANUAL_REVIEW_REQUIRED: " + originalMessage
+          : originalMessage;
       const nextRetryAt = new Date(
         Date.now() + this.config.retryDelayMinutes * 60_000
       );
 
-      if (dealId !== undefined && metadata) {
+      if (
+        dealId !== undefined &&
+        metadata &&
+        !databaseSuccessStarted
+      ) {
         await this.markDealAsFailedSafely(dealId, metadata, message);
       }
 
@@ -201,8 +233,20 @@ export class CalculatorInquiryBitrix24SyncService {
 
   private async ensureContact(
     inquiry: StoredCalculatorInquiryLead,
-    metadata: Bitrix24RuntimeMetadata
+    metadata: Bitrix24RuntimeMetadata,
+    onCrmWrite: () => void = () => {}
   ): Promise<number> {
+    const protectedEmails = getProtectedContactEmails();
+    const protectedIds = getProtectedContactIds();
+
+    if (
+      protectedEmails.has(
+        normalizeProtectedContactEmail(inquiry.customer.email)
+      )
+    ) {
+      throw new Error("PROTECTED_CUSTOMER_EMAIL");
+    }
+
     const ids = new Set<number>();
 
     for (const [type, value] of [
@@ -233,16 +277,51 @@ export class CalculatorInquiryBitrix24SyncService {
       );
     }
 
-    const fields = this.buildContactFields(inquiry, metadata);
     const existingId = [...ids][0];
 
     if (existingId !== undefined) {
-      await this.client.call("crm.contact.update", {
-        id: existingId,
-        fields,
-      });
+      if (protectedIds.has(existingId)) {
+        throw new Error(
+          "PROTECTED_TECHNICAL_CONTACT: " + existingId
+        );
+      }
+
+      const response = await this.client.call<{
+        result?: {
+          ID?: string | number;
+          EMAIL?: Array<{ VALUE?: string }>;
+        };
+      }>("crm.contact.get", { id: existingId });
+
+      const existingContact = response.result;
+
+      if (
+        !existingContact ||
+        Number(existingContact.ID) !== existingId
+      ) {
+        throw new Error("CONTACT_VERIFICATION_FAILED");
+      }
+
+      const containsProtectedEmail =
+        (existingContact.EMAIL ?? []).some((item) =>
+          protectedEmails.has(
+            normalizeProtectedContactEmail(item.VALUE)
+          )
+        );
+
+      if (containsProtectedEmail) {
+        throw new Error(
+          "PROTECTED_TECHNICAL_CONTACT: " + existingId
+        );
+      }
+
+      // Preserve existing CRM data and marketing consent.
       return existingId;
     }
+
+    const fields = this.buildContactFields(inquiry, metadata);
+
+    onCrmWrite();
 
     const response = await this.client.call<Bitrix24ContactAddResponse>(
       "crm.contact.add",
@@ -294,25 +373,39 @@ export class CalculatorInquiryBitrix24SyncService {
     };
   }
 
-  private async ensureDeal(
-    inquiry: StoredCalculatorInquiryLead,
-    contactId: number,
-    metadata: Bitrix24RuntimeMetadata
-  ): Promise<number> {
+  private async assertNoExistingDeal(
+    inquiryId: string
+  ): Promise<void> {
     const response = await this.client.call<{
       result?: Bitrix24DealListItem[];
     }>("crm.deal.list", {
       order: { ID: "ASC" },
-      filter: { [`=${DEAL_FIELDS.webInquiryId}`]: inquiry.id },
+      filter: {
+        ["=" + DEAL_FIELDS.webInquiryId]: inquiryId
+      },
       select: ["ID", "TITLE", DEAL_FIELDS.webInquiryId],
     });
-    const matches = response.result ?? [];
 
-    if (matches.length > 1) {
+    if (!Array.isArray(response.result)) {
+      throw new Error("DEAL_LOOKUP_VERIFICATION_FAILED");
+    }
+
+    if (response.result.length > 0) {
       throw new Error(
-        `Znaleziono ${matches.length} Deali z ID zapytania ${inquiry.id}. Wymagane jest ręczne połączenie duplikatów.`
+        "MANUAL_REVIEW_REQUIRED: EXISTING_DEAL_FOUND: " +
+        response.result.map((item) => item.ID).join(", ")
       );
     }
+  }
+
+  private async ensureDeal(
+    inquiry: StoredCalculatorInquiryLead,
+    contactId: number,
+    metadata: Bitrix24RuntimeMetadata,
+    onCrmWrite: () => void
+  ): Promise<number> {
+    // Recheck immediately before the creation attempt.
+    await this.assertNoExistingDeal(inquiry.id);
 
     const fields = this.buildDealFields(
       inquiry,
@@ -320,17 +413,8 @@ export class CalculatorInquiryBitrix24SyncService {
       metadata,
       "Synchronizacja"
     );
-    const existingId = Number(matches[0]?.ID);
 
-    if (Number.isFinite(existingId)) {
-      await this.client.call("crm.item.update", {
-        entityTypeId: this.config.dealEntityTypeId,
-        id: existingId,
-        fields,
-        useOriginalUfNames: "Y",
-      });
-      return existingId;
-    }
+    onCrmWrite();
 
     const created = await this.client.call<Bitrix24ItemAddResponse>(
       "crm.item.add",
@@ -340,10 +424,11 @@ export class CalculatorInquiryBitrix24SyncService {
         useOriginalUfNames: "Y",
       }
     );
+
     const id = Number(created.result?.item?.id);
 
-    if (!Number.isFinite(id)) {
-      throw new Error("Bitrix24 nie zwrócił ID utworzonego Deala.");
+    if (!Number.isSafeInteger(id) || id <= 0) {
+      throw new Error("DEAL_CREATION_RESULT_UNVERIFIED");
     }
 
     return id;
@@ -748,6 +833,47 @@ function removeUndefinedFields(
   return Object.fromEntries(
     Object.entries(fields).filter(([, value]) => value !== undefined)
   );
+}
+
+function normalizeProtectedContactEmail(
+  value: unknown
+): string {
+  const raw = String(value ?? "").trim();
+  const address = raw.match(/<([^<>]+)>\s*$/)?.[1] ?? raw;
+
+  return address.trim().toLowerCase();
+}
+
+function getProtectedContactEmails(): Set<string> {
+  const values = [
+    process.env.CONTACT_FORM_FROM,
+    process.env.CALCULATOR_INQUIRY_NOTIFICATION_FROM,
+    ...(process.env.CONTACT_FORM_TO ?? "").split(","),
+    ...(process.env.CALCULATOR_INQUIRY_NOTIFICATION_TO ?? "").split(","),
+  ];
+
+  return new Set(
+    values
+      .map(normalizeProtectedContactEmail)
+      .filter(Boolean)
+  );
+}
+
+function getProtectedContactIds(): Set<number> {
+  const values = (
+    process.env.BITRIX24_PROTECTED_CONTACT_IDS ?? ""
+  )
+    .split(",")
+    .map((value) => value.trim())
+    .filter(Boolean);
+
+  const ids = values.map(Number);
+
+  if (ids.some((id) => !Number.isSafeInteger(id) || id <= 0)) {
+    throw new Error("INVALID_PROTECTED_CONTACT_IDS");
+  }
+
+  return new Set(ids);
 }
 
 function sanitizeError(error: unknown): string {
