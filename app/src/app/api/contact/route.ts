@@ -1,4 +1,10 @@
 import { consumeRequestRateLimit } from "@/security/request-rate-limit";
+import { randomUUID } from "node:crypto";
+import { ContactInquiryBitrix24SyncService } from "@/inquiries/sync/ContactInquiryBitrix24SyncService";
+import {
+  ContactInquiryRepository,
+  type ContactInquiryTopic,
+} from "@/inquiries/repositories/ContactInquiryRepository";
 
 interface ContactPayload {
   name: string;
@@ -85,6 +91,104 @@ export async function POST(request: Request): Promise<Response> {
     });
   }
 
+  const databaseEnabled =
+    process.env.CONTACT_INQUIRY_DATABASE_ENABLED === "true";
+
+  let repository: ContactInquiryRepository | undefined;
+  let inquiryId: string | undefined;
+
+  const acceptedResponse = () => Response.json({
+    success: true,
+    message: "Wiadomość została przyjęta.",
+  });
+
+  if (databaseEnabled) {
+    const rawId = (payload as Record<string, unknown>).submissionId;
+
+    if (
+      rawId !== undefined &&
+      (
+        typeof rawId !== "string" ||
+        !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(rawId)
+      )
+    ) {
+      return Response.json({
+        success: false,
+        message: "Nieprawidłowy identyfikator zgłoszenia.",
+      }, { status: 400 });
+    }
+
+    inquiryId = "contact_" + (
+      typeof rawId === "string"
+        ? rawId.toLowerCase()
+        : randomUUID()
+    );
+
+    const topic = (
+      Object.prototype.hasOwnProperty.call(TOPICS, data.topic)
+        ? data.topic
+        : "general"
+    ) as ContactInquiryTopic;
+
+    repository = new ContactInquiryRepository();
+
+    try {
+      await repository.save({
+        id: inquiryId,
+        receivedAt: new Date().toISOString(),
+        customer: {
+          name: data.name,
+          email: data.email,
+          phone: data.phone,
+        },
+        topic,
+        message: data.message,
+      });
+    } catch (error) {
+      const conflict =
+        error instanceof Error &&
+        error.message === "CONTACT_INQUIRY_ID_CONFLICT";
+
+      console.error("Contact inquiry persistence failed", {
+        inquiryId,
+        conflict,
+      });
+
+      return Response.json({
+        success: false,
+        message: conflict
+          ? "Zmieniono treść zgłoszenia. Wyślij formularz ponownie."
+          : "Nie udało się zapisać zgłoszenia. Spróbuj ponownie.",
+      }, { status: conflict ? 409 : 503 });
+    }
+  }
+
+  // A durable submission is already stored. CRM must not change its HTTP outcome.
+  // Await the operation: an unawaited promise can be lost when the request ends.
+  if (repository && inquiryId && process.env.CONTACT_INQUIRY_BITRIX24_ENABLED === "true") {
+    try {
+      const result = await new ContactInquiryBitrix24SyncService().syncInquiry(inquiryId);
+      if (result.status === "failed") {
+        console.error("Contact inquiry CRM synchronization failed", { inquiryId });
+      }
+    } catch {
+      console.error("Contact inquiry CRM synchronization interrupted", { inquiryId });
+    }
+  }
+
+  const sendEmail = (
+    channel: "internal" | "customer",
+    options: RequestInit
+  ): Promise<Response> => {
+    if (repository && inquiryId) {
+      return sendStoredContactEmail(
+        repository, inquiryId, channel, options
+      );
+    }
+
+    return fetch("https://api.resend.com/emails", options);
+  };
+
   const apiKey = process.env.RESEND_API_KEY;
 
   const from =
@@ -99,6 +203,10 @@ export async function POST(request: Request): Promise<Response> {
   if (!apiKey || !from || recipients.length === 0) {
     console.error("Contact form email configuration is incomplete.");
 
+    if (repository) {
+      return acceptedResponse();
+    }
+
     return Response.json(
       {
         success: false,
@@ -109,9 +217,12 @@ export async function POST(request: Request): Promise<Response> {
     );
   }
 
-  const topicLabel = TOPICS[data.topic] ?? TOPICS.general;
+  const topicLabel =
+    Object.prototype.hasOwnProperty.call(TOPICS, data.topic)
+      ? TOPICS[data.topic]
+      : TOPICS.general;
 
-  const response = await fetch("https://api.resend.com/emails", {
+  const response = await sendEmail("internal", {
     method: "POST",
     headers: {
       Authorization: `Bearer ${apiKey}`,
@@ -150,28 +261,23 @@ export async function POST(request: Request): Promise<Response> {
   });
 
 if (!response.ok) {
-  const body = await response.text();
-
   console.error("Contact form Resend error:", {
     status: response.status,
-    body,
   });
 
-  return Response.json(
-    {
+  if (!repository) {
+    return Response.json({
       success: false,
-      message:
-        "Nie udało się wysłać wiadomości. Spróbuj ponownie później.",
-    },
-    { status: 500 }
-  );
+      message: "Nie udało się wysłać wiadomości. Spróbuj ponownie później.",
+    }, { status: 500 });
+  }
 }
 
 // Automatyczne potwierdzenie dla klienta.
 // Ewentualny błąd tego maila nie powoduje błędu formularza,
 // ponieważ wiadomość do MoonGlass została już poprawnie dostarczona.
 try {
-  const confirmationResponse = await fetch("https://api.resend.com/emails", {
+  const confirmationResponse = await sendEmail("customer", {
     method: "POST",
     headers: {
       Authorization: `Bearer ${apiKey}`,
@@ -225,15 +331,17 @@ try {
   });
 
   if (!confirmationResponse.ok) {
-    const confirmationBody = await confirmationResponse.text();
 
     console.error("Contact form confirmation email error:", {
       status: confirmationResponse.status,
-      body: confirmationBody,
     });
   }
 } catch (error) {
   console.error("Contact form confirmation email exception:", error);
+}
+
+if (repository) {
+  return acceptedResponse();
 }
 
 return Response.json({
@@ -334,4 +442,89 @@ function escapeHtml(value: string): string {
     .replaceAll(">", "&gt;")
     .replaceAll('"', "&quot;")
     .replaceAll("'", "&#039;");
+}
+
+async function sendStoredContactEmail(
+  repository: ContactInquiryRepository,
+  id: string,
+  channel: "internal" | "customer",
+  options: RequestInit
+): Promise<Response> {
+  try {
+    if (!(await repository.claimEmail(id, channel))) {
+      // Already handled or requires review.
+      return new Response(null, { status: 204 });
+    }
+  } catch {
+    console.error("Contact email claim failed", { id, channel });
+    return new Response(null, { status: 503 });
+  }
+
+  async function record(
+    status: "accepted" | "failed" | "manual_review",
+    providerId: string | null,
+    error: string | null
+  ) {
+    try {
+      await repository.finishEmail(
+        id, channel, status, providerId, error
+      );
+    } catch {
+      console.error("Contact email status persistence failed", {
+        id, channel
+      });
+    }
+  }
+
+  let response: Response;
+
+  try {
+    response = await fetch("https://api.resend.com/emails", {
+      ...options,
+      signal: AbortSignal.timeout(10000),
+    });
+  } catch {
+    await record(
+      "manual_review", null, "EMAIL_TRANSPORT_UNCERTAIN"
+    );
+
+    return new Response(null, { status: 502 });
+  }
+
+  if (!response.ok) {
+    const uncertain =
+      response.status >= 500 ||
+      response.status === 408 ||
+      response.status === 409;
+
+    await record(
+      uncertain ? "manual_review" : "failed",
+      null,
+      "RESEND_HTTP_" + response.status
+    );
+
+    return response;
+  }
+
+  let providerId: string | null = null;
+
+  try {
+    const result = await response.clone().json();
+
+    if (typeof result.id === "string" && result.id.trim()) {
+      providerId = result.id;
+    }
+  } catch {
+    // Successful HTTP status alone is not sufficient.
+  }
+
+  if (providerId) {
+    await record("accepted", providerId, null);
+  } else {
+    await record(
+      "manual_review", null, "EMAIL_RESULT_UNVERIFIED"
+    );
+  }
+
+  return response;
 }

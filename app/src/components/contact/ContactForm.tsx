@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useState, type FormEvent } from "react";
+import { useRef, useState, type FormEvent } from "react";
 
 import { trackMetaLead } from "@/marketing/meta-events";
 
@@ -17,8 +17,17 @@ export function ContactForm() {
     message: "",
   });
 
+  const pendingSubmission = useRef<{
+    fingerprint: string;
+    id: string;
+  } | null>(null);
+
+  const submitting = useRef(false);
+
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+
+    if (submitting.current) return;
 
     const form = event.currentTarget;
     const formData = new FormData(form);
@@ -28,19 +37,35 @@ export function ContactForm() {
       message: "",
     });
 
+    submitting.current = true;
+
     try {
+      const payload = {
+        name: formData.get("name"),
+        email: formData.get("email"),
+        phone: formData.get("phone"),
+        topic: formData.get("topic"),
+        message: formData.get("message"),
+        website: formData.get("website"),
+      };
+
+      const fingerprint = JSON.stringify(payload);
+
+      if (pendingSubmission.current?.fingerprint !== fingerprint) {
+        pendingSubmission.current = {
+          fingerprint,
+          id: crypto.randomUUID(),
+        };
+      }
+
       const response = await fetch("/api/contact", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
         },
         body: JSON.stringify({
-          name: formData.get("name"),
-          email: formData.get("email"),
-          phone: formData.get("phone"),
-          topic: formData.get("topic"),
-          message: formData.get("message"),
-          website: formData.get("website"),
+          ...payload,
+          submissionId: pendingSubmission.current.id,
         }),
       });
 
@@ -60,6 +85,8 @@ export function ContactForm() {
         return;
       }
 
+      pendingSubmission.current = null;
+
       trackMetaLead("contact_form");
 
       form.reset();
@@ -75,6 +102,8 @@ export function ContactForm() {
         message:
           "Nie udało się połączyć z serwerem. Spróbuj ponownie później.",
       });
+    } finally {
+      submitting.current = false;
     }
   }
 

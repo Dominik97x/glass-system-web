@@ -16,6 +16,7 @@ import {
   PAYMENT_SCHEDULE_305020,
 } from "@/lib/payment-schedule";
 import { Bitrix24Client } from "@/integrations/bitrix24/Bitrix24Client";
+import { Bitrix24ContactService } from "@/integrations/bitrix24/Bitrix24ContactService";
 import { Bitrix24InquiryProductRowBuilder } from "@/integrations/bitrix24/Bitrix24InquiryProductRowBuilder";
 import {
   getBitrix24Config,
@@ -27,9 +28,7 @@ import {
   type Bitrix24RuntimeMetadata,
 } from "@/integrations/bitrix24/Bitrix24RuntimeMetadataResolver";
 import type {
-  Bitrix24ContactAddResponse,
   Bitrix24DealListItem,
-  Bitrix24DuplicateSearchResult,
   Bitrix24ItemAddResponse,
 } from "@/integrations/bitrix24/Bitrix24Types";
 import { CalculatorInquiryBitrix24SyncStore } from "./CalculatorInquiryBitrix24SyncStore";
@@ -236,104 +235,13 @@ export class CalculatorInquiryBitrix24SyncService {
     metadata: Bitrix24RuntimeMetadata,
     onCrmWrite: () => void = () => {}
   ): Promise<number> {
-    const protectedEmails = getProtectedContactEmails();
-    const protectedIds = getProtectedContactIds();
+    const contactService = new Bitrix24ContactService(this.client);
 
-    if (
-      protectedEmails.has(
-        normalizeProtectedContactEmail(inquiry.customer.email)
-      )
-    ) {
-      throw new Error("PROTECTED_CUSTOMER_EMAIL");
-    }
-
-    const ids = new Set<number>();
-
-    for (const [type, value] of [
-      ["EMAIL", inquiry.customer.email],
-      ["PHONE", inquiry.customer.phone],
-    ] as const) {
-      if (!value.trim()) continue;
-
-      const response = await this.client.call<{
-        result?: Bitrix24DuplicateSearchResult;
-      }>("crm.duplicate.findbycomm", {
-        entity_type: "CONTACT",
-        type,
-        values: [value],
-      });
-
-      for (const id of response.result?.CONTACT ?? []) {
-        const parsed = Number(id);
-        if (Number.isFinite(parsed)) ids.add(parsed);
-      }
-    }
-
-    if (ids.size > 1) {
-      throw new Error(
-        `E-mail i telefon klienta wskazują różne lub zduplikowane kontakty Bitrix24: ${[
-          ...ids,
-        ].join(", ")}.`
-      );
-    }
-
-    const existingId = [...ids][0];
-
-    if (existingId !== undefined) {
-      if (protectedIds.has(existingId)) {
-        throw new Error(
-          "PROTECTED_TECHNICAL_CONTACT: " + existingId
-        );
-      }
-
-      const response = await this.client.call<{
-        result?: {
-          ID?: string | number;
-          EMAIL?: Array<{ VALUE?: string }>;
-        };
-      }>("crm.contact.get", { id: existingId });
-
-      const existingContact = response.result;
-
-      if (
-        !existingContact ||
-        Number(existingContact.ID) !== existingId
-      ) {
-        throw new Error("CONTACT_VERIFICATION_FAILED");
-      }
-
-      const containsProtectedEmail =
-        (existingContact.EMAIL ?? []).some((item) =>
-          protectedEmails.has(
-            normalizeProtectedContactEmail(item.VALUE)
-          )
-        );
-
-      if (containsProtectedEmail) {
-        throw new Error(
-          "PROTECTED_TECHNICAL_CONTACT: " + existingId
-        );
-      }
-
-      // Preserve existing CRM data and marketing consent.
-      return existingId;
-    }
-
-    const fields = this.buildContactFields(inquiry, metadata);
-
-    onCrmWrite();
-
-    const response = await this.client.call<Bitrix24ContactAddResponse>(
-      "crm.contact.add",
-      { fields }
+    return contactService.ensureContact(
+      inquiry.customer,
+      () => this.buildContactFields(inquiry, metadata),
+      onCrmWrite
     );
-    const id = Number(response.result);
-
-    if (!Number.isFinite(id)) {
-      throw new Error("Bitrix24 nie zwrócił ID utworzonego kontaktu.");
-    }
-
-    return id;
   }
 
   private buildContactFields(
@@ -833,47 +741,6 @@ function removeUndefinedFields(
   return Object.fromEntries(
     Object.entries(fields).filter(([, value]) => value !== undefined)
   );
-}
-
-function normalizeProtectedContactEmail(
-  value: unknown
-): string {
-  const raw = String(value ?? "").trim();
-  const address = raw.match(/<([^<>]+)>\s*$/)?.[1] ?? raw;
-
-  return address.trim().toLowerCase();
-}
-
-function getProtectedContactEmails(): Set<string> {
-  const values = [
-    process.env.CONTACT_FORM_FROM,
-    process.env.CALCULATOR_INQUIRY_NOTIFICATION_FROM,
-    ...(process.env.CONTACT_FORM_TO ?? "").split(","),
-    ...(process.env.CALCULATOR_INQUIRY_NOTIFICATION_TO ?? "").split(","),
-  ];
-
-  return new Set(
-    values
-      .map(normalizeProtectedContactEmail)
-      .filter(Boolean)
-  );
-}
-
-function getProtectedContactIds(): Set<number> {
-  const values = (
-    process.env.BITRIX24_PROTECTED_CONTACT_IDS ?? ""
-  )
-    .split(",")
-    .map((value) => value.trim())
-    .filter(Boolean);
-
-  const ids = values.map(Number);
-
-  if (ids.some((id) => !Number.isSafeInteger(id) || id <= 0)) {
-    throw new Error("INVALID_PROTECTED_CONTACT_IDS");
-  }
-
-  return new Set(ids);
 }
 
 function sanitizeError(error: unknown): string {
