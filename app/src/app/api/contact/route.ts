@@ -1,5 +1,6 @@
 import { consumeRequestRateLimit } from "@/security/request-rate-limit";
 import { randomUUID } from "node:crypto";
+import { readOptionalContactAttribution } from "@/inquiries/validators/inquiry-attribution-validator";
 import { ContactInquiryBitrix24SyncService } from "@/inquiries/sync/ContactInquiryBitrix24SyncService";
 import {
   ContactInquiryRepository,
@@ -143,6 +144,7 @@ export async function POST(request: Request): Promise<Response> {
         },
         topic,
         message: data.message,
+        attribution: readOptionalContactAttribution(payload as Record<string, unknown>),
       });
     } catch (error) {
       const conflict =

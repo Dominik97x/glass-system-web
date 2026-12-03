@@ -1,3 +1,5 @@
+import { resolveInquiryClaimPolicy } from "./InquirySyncWorker";
+import type { InquiryQueuePolicy } from "./InquirySyncQueue";
 import type { StoredCalculatorInquiryLead } from "@/domain/StoredCalculatorInquiryLead";
 import {
   type CalculatorInquiryDatabaseRow,
@@ -8,8 +10,11 @@ import { runCalculatorInquiryDatabaseOperation } from "@/inquiries/repositories/
 const PROCESSING_STALE_AFTER_MINUTES = 10;
 
 export class CalculatorInquiryBitrix24SyncStore {
-  async claim(id: string): Promise<StoredCalculatorInquiryLead | null> {
-    const result = await runCalculatorInquiryDatabaseOperation((pool) =>
+  constructor(private readonly claimRun = runCalculatorInquiryDatabaseOperation) {}
+
+  async claim(id: string, inputPolicy?: InquiryQueuePolicy): Promise<StoredCalculatorInquiryLead | null> {
+    const policy = resolveInquiryClaimPolicy(inputPolicy);
+    const result = await this.claimRun((pool) =>
       pool.query<CalculatorInquiryDatabaseRow>(
         `
           update calculator_inquiries
@@ -28,9 +33,21 @@ export class CalculatorInquiryBitrix24SyncStore {
             )
             and coalesce(bitrix24_error, '')
               not like 'MANUAL_REVIEW_REQUIRED:%'
+          and ($2::timestamptz is null or (
+              received_at >= $2::timestamptz
+              and bitrix24_contact_id is null and bitrix24_deal_id is null
+              and bitrix24_sync_attempts >= 0 and bitrix24_sync_attempts < $3::integer
+              and left(coalesce(bitrix24_error, ''), length('MANUAL_REVIEW_REQUIRED:')) <> 'MANUAL_REVIEW_REQUIRED:'
+              and (
+                (bitrix24_sync_status = 'pending' and bitrix24_sync_attempts = 0 and coalesce(bitrix24_error, '') = '')
+                or (bitrix24_sync_status = 'failed' and bitrix24_sync_attempts > 0
+                    and bitrix24_next_retry_at is not null and bitrix24_next_retry_at <= now()
+                    and coalesce(bitrix24_error, '') <> '')
+              )
+            ))
           returning *
         `,
-        [id]
+        [id, policy?.notBefore ?? null, policy?.maxAttempts ?? null]
       )
     );
 

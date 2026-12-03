@@ -1,3 +1,4 @@
+import type { InquiryQueuePolicy } from "./InquirySyncQueue";
 import type { ContactInquiry } from "@/inquiries/repositories/ContactInquiryRepository";
 import { Bitrix24Client } from "@/integrations/bitrix24/Bitrix24Client";
 import { Bitrix24ContactService } from "@/integrations/bitrix24/Bitrix24ContactService";
@@ -82,10 +83,10 @@ export class ContactInquiryBitrix24SyncService {
     if (response.result.length) throw new Error(REVIEW + "EXISTING_DEAL_FOUND");
   }
 
-  async syncInquiry(id: string): Promise<ContactInquirySyncResult> {
+  async syncInquiry(id: string, inputPolicy?: InquiryQueuePolicy): Promise<ContactInquirySyncResult> {
     if (process.env.CONTACT_INQUIRY_DATABASE_ENABLED !== "true" ||
         process.env.CONTACT_INQUIRY_BITRIX24_ENABLED !== "true" || !this.config.enabled) return {status: "skipped"};
-    const claim = await this.store.claim(id);
+    const claim = await this.store.claim(id, inputPolicy);
     if (!claim) return {status: "busy"};
     const { inquiry, attempt } = claim;
     let writeAttempted = false;
@@ -123,6 +124,16 @@ export class ContactInquiryBitrix24SyncService {
         [D+"SYNC_STATUS"]: enumId(df, D+"SYNC_STATUS", "Zsynchronizowano"),
         [D+"SYNCED_AT"]: new Date().toISOString(), [D+"SYNC_ERROR"]: "",
       };
+      // Map campaign data from the durable record, never the retry payload.
+      const attribution = inquiry.attribution;
+      if (attribution) {
+        for (const key of ["utmSource", "utmMedium", "utmCampaign", "utmContent", "utmTerm"] as const) {
+          if (attribution[key]) fields[key] = attribution[key];
+        }
+        if (attribution.landingPage && df[D+"SOURCE_URL"]) {
+          fields[D+"SOURCE_URL"] = attribution.landingPage;
+        }
+      }
       if (inquiry.topic === "winter_garden" || inquiry.topic === "terrace_roof") {
         fields[D+"PRODUCT_TYPE"] = enumId(df, D+"PRODUCT_TYPE", title);
       }

@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useRef, useState, type FormEvent } from "react";
 
 import { trackMetaLead } from "@/marketing/meta-events";
+import { readMarketingAttributionForInquiry } from "@/marketing/attribution";
 
 type FormStatus =
   | { type: "idle"; message: "" }
@@ -66,6 +67,7 @@ export function ContactForm() {
         body: JSON.stringify({
           ...payload,
           submissionId: pendingSubmission.current.id,
+          attribution: readMarketingAttributionForInquiry(),
         }),
       });
 

@@ -1,0 +1,91 @@
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const assert = require('node:assert/strict');
+const {createRequire} = require('node:module');
+delete process.env.DATABASE_URL;
+process.env.INQUIRY_SYNC_WORKER_ENABLED = 'false';
+const pg = require('pg');
+const blocked = () => { throw new Error('REAL_NETWORK_BLOCKED'); };
+pg.Pool.prototype.query = blocked;
+pg.Pool.prototype.connect = blocked;
+pg.Client.prototype.connect = blocked;
+pg.Client.prototype.query = blocked;
+globalThis.fetch = blocked;
+const {PGlite} = createRequire(path.join(os.tmpdir(),'MoonGlass-PGlite-Test','package.json'))('@electric-sql/pglite');
+const {runInquirySyncWorker, assertInquiryWorkerEnvironment, resolveInquiryClaimPolicy} = require('../src/inquiries/sync/InquirySyncWorker.ts');
+const {InquirySyncQueue} = require('../src/inquiries/sync/InquirySyncQueue.ts');
+const {ContactInquiryBitrix24SyncStore} = require('../src/inquiries/sync/ContactInquiryBitrix24SyncStore.ts');
+const {CalculatorInquiryBitrix24SyncStore} = require('../src/inquiries/sync/CalculatorInquiryBitrix24SyncStore.ts');
+const policy = {notBefore:'2026-12-01T00:00:00Z',maxAttempts:5,limit:5};
+let passed=0;
+function pass(name){++passed;console.log('PASS',name);}
+async function main(){
+  const env = {INQUIRY_SYNC_WORKER_ENABLED:'true',BITRIX24_CONTACT_IDENTITY_GUARD_ENABLED:'true',CALCULATOR_INQUIRY_REPOSITORY:'database',CONTACT_INQUIRY_DATABASE_ENABLED:'true',CONTACT_INQUIRY_BITRIX24_ENABLED:'true',BITRIX24_PROTECTED_CONTACT_IDS:'63',BITRIX24_RETRY_NOT_BEFORE:policy.notBefore};
+  const config={enabled:true,retryDelayMinutes:15};
+  assert.doesNotThrow(()=>assertInquiryWorkerEnvironment(env,config));
+  for(const key of Object.keys(env)) assert.throws(()=>assertInquiryWorkerEnvironment({...env,[key]:undefined},config));
+  assert.throws(()=>assertInquiryWorkerEnvironment(env,{...config,enabled:false}));
+  assert.throws(()=>assertInquiryWorkerEnvironment(env,{...config,retryDelayMinutes:14}));
+  pass('EXECUTION_GATES_FAIL_CLOSED');
+  assert.equal(resolveInquiryClaimPolicy(),undefined);
+  process.env.INQUIRY_SYNC_WORKER_ENABLED='true';
+  delete process.env.BITRIX24_RETRY_NOT_BEFORE;
+  assert.throws(()=>resolveInquiryClaimPolicy(),/QUEUE_CUTOFF_REQUIRED/);
+  process.env.BITRIX24_RETRY_NOT_BEFORE=policy.notBefore;
+  assert.equal(resolveInquiryClaimPolicy().maxAttempts,5);
+  assert.throws(()=>resolveInquiryClaimPolicy({...policy,maxAttempts:6}),/WORKER_CLAIM_POLICY_MISMATCH/);
+  process.env.INQUIRY_SYNC_WORKER_ENABLED='false';
+  pass('DIRECT_CLAIMS_USE_ACTIVE_WORKER_POLICY');
+  const deps = {inspect:async source=>({counts:{},readyIds:source==='calculator'?['inq_a','inq_b','inq_c','inq_d']:['contact_a','contact_b','contact_c']}),sync:async()=>({status:'synced'})};
+  let calls=[],active=0;
+  const summary=await runInquirySyncWorker(policy,{...deps,sync:async(source,id,p)=>{assert.equal(active++,0);assert.equal(p.maxAttempts,5);calls.push(id);await Promise.resolve();active--;return {status:'synced'};}});
+  assert.deepEqual(calls,['inq_a','contact_a','inq_b','contact_b','inq_c']);assert.equal(summary.synced,5);assert.equal(summary.attempted,5);pass('TOTAL_BATCH_LIMIT_AND_SEQUENTIAL_FAIRNESS');
+  calls=[];
+  const mixed=await runInquirySyncWorker(policy,{...deps,sync:async(source,id)=>{calls.push(id);return {status:id==='inq_a'?'busy':id==='contact_a'?'failed':'synced'};}});
+  assert.equal(mixed.busy,1);assert.equal(mixed.failed,1);assert.equal(mixed.synced,3);pass('BUSY_AND_RECORDED_FAILURE_NOT_REPLAYED');
+  calls=[];
+  const interrupted=await runInquirySyncWorker(policy,{...deps,sync:async(source,id)=>{calls.push(id);throw new Error('SIMULATED_UNCERTAIN_RESULT');}});
+  assert.equal(interrupted.aborted,true);assert.equal(interrupted.interrupted,1);assert.equal(calls.length,1);pass('UNEXPECTED_EXCEPTION_STOPS_BATCH');
+  calls=[];
+  const skipped=await runInquirySyncWorker(policy,{...deps,sync:async(source,id)=>{calls.push(id);return {status:'skipped'};}});
+  assert.equal(skipped.aborted,true);assert.equal(skipped.skipped,1);assert.equal(calls.length,1);pass('SKIPPED_INTEGRATION_STOPS_BATCH');
+  await assert.rejects(()=>runInquirySyncWorker(policy,{...deps,inspect:async s=>{if(s==='contact')throw new Error('DB');return deps.inspect(s);},sync:blocked}));
+  await assert.rejects(()=>runInquirySyncWorker(policy,{...deps,inspect:async()=>({readyIds:['invalid_id']}),sync:blocked}),/WORKER_PLAN_UNVERIFIED/);
+  await assert.rejects(()=>runInquirySyncWorker({...policy,limit:6},deps),/WORKER_BATCH_POLICY_EXCEEDED/);
+  pass('INVALID_PLAN_NEVER_DISPATCHES');
+  const empty=await runInquirySyncWorker(policy,{inspect:async()=>({counts:{},readyIds:[]}),sync:blocked});assert.equal(empty.attempted,0);pass('EMPTY_PLAN_NO_CRM_CALLS');
+  const db=new PGlite();
+  try {
+    await db.waitReady;
+    await db.exec(fs.readFileSync('../database/005_create_contact_inquiries.sql','utf8'));
+    // Real calculator claim columns with a minimal synthetic lead; no production data.
+    await db.exec(`create table calculator_inquiries (like contact_inquiries including defaults);
+      alter table calculator_inquiries add primary key(id), add column status text not null default 'new', add column quote_snapshot jsonb not null default '{}'::jsonb`);
+    const run=op=>op({query:(sql,params)=>db.query(sql,params)});
+    const queue=new InquirySyncQueue(run);
+    const stores={calculator:new CalculatorInquiryBitrix24SyncStore(run),contact:new ContactInquiryBitrix24SyncStore(run)};
+    for(const source of ['calculator','contact']) {
+      const table=source==='calculator'?'calculator_inquiries':'contact_inquiries';
+      const prefix=source==='calculator'?'inq_':'contact_';
+      const newDate='2026-12-02T00:00:00Z';
+      const due=new Date(Date.now()-60000).toISOString();
+      const future=new Date(Date.now()+3600000).toISOString();
+      const add=async(suffix,date=newDate,status='pending',attempts=0,error=null,retry=null,deal=null)=>db.query(`insert into ${table}(id,received_at,customer_name,customer_email,customer_phone,topic,customer_message,bitrix24_sync_status,bitrix24_sync_attempts,bitrix24_error,bitrix24_next_retry_at,bitrix24_deal_id) values($1,$2,'Test','test@example.invalid','123456789','general','Test',$3,$4,$5,$6,$7)`,[prefix+suffix,date,status,attempts,error,retry,deal]);
+      await add('ready');await add('old','2026-09-10T00:00:00Z');await add('limit',newDate,'failed',5,'CRM_READ_FAILED',due);await add('future',newDate,'failed',1,'CRM_READ_FAILED',future);await add('manual',newDate,'failed',1,'MANUAL_REVIEW_REQUIRED: uncertain',due);await add('existing',newDate,'failed',1,'CRM_READ_FAILED',due,241);await add('processing',newDate,'processing',1);await add('reset',newDate,'pending',1);await add('noerror',newDate,'failed',1,null,due);await add('nodate',newDate,'failed',1,'CRM_READ_FAILED');await add('due',newDate,'failed',4,'CRM_READ_FAILED',due);
+      for(const suffix of ['old','limit','future','manual','existing','processing','reset','noerror','nodate']) assert.equal(await stores[source].claim(prefix+suffix,policy),null,suffix);
+      const race=await Promise.all([stores[source].claim(prefix+'ready',policy),stores[source].claim(prefix+'ready',policy)]);assert.equal(race.filter(Boolean).length,1);assert.ok(await stores[source].claim(prefix+'due',policy));
+      const rows=(await db.query(`select id,bitrix24_sync_attempts,bitrix24_sync_status from ${table} where id in ($1,$2) order by id`,[prefix+'ready',prefix+'due'])).rows;
+      assert.deepEqual(rows.map(r=>Number(r.bitrix24_sync_attempts)),[5,1]);assert.ok(rows.every(r=>r.bitrix24_sync_status==='processing'));
+      pass(source.toUpperCase()+'_ATOMIC_CUTOFF_CAP_AND_STATUS_GATES');
+      await add('race');const snapshot=await queue.inspect(source,policy);assert.ok(snapshot.readyIds.includes(prefix+'race'));
+      await db.query(`update ${table} set bitrix24_sync_status='failed',bitrix24_sync_attempts=5,bitrix24_error='CRM_READ_FAILED',bitrix24_next_retry_at=$2 where id=$1`,[prefix+'race',due]);
+      assert.equal(await stores[source].claim(prefix+'race',policy),null);pass(source.toUpperCase()+'_STALE_PLAN_CANNOT_BYPASS_CAP');
+      await add('unknown',newDate,'failed',1,'UNKNOWN_FAILURE',due);
+      const unknown=await stores[source].claim(prefix+'unknown',policy);assert.equal(Boolean(unknown),source==='calculator');pass(source.toUpperCase()+'_SOURCE_SPECIFIC_RETRY_POLICY');
+      await add('directold','2026-09-10T00:00:00Z');process.env.INQUIRY_SYNC_WORKER_ENABLED='true';assert.equal(await stores[source].claim(prefix+'directold'),null);process.env.INQUIRY_SYNC_WORKER_ENABLED='false';pass(source.toUpperCase()+'_ACTIVE_POLICY_BLOCKS_DIRECT_HISTORICAL_CLAIM');
+    }
+    console.log('=== INQUIRY WORKER TESTS PASS ===');console.log('TOTAL PASSED:',passed);
+  } finally {await db.close();console.log('TEMPORARY_DATABASE_CLOSED');}
+}
+main().catch(e=>{console.error('TEST_FAILED',e.message);process.exitCode=1;});

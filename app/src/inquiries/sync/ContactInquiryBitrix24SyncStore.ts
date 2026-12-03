@@ -1,3 +1,5 @@
+import { resolveInquiryClaimPolicy } from "./InquirySyncWorker";
+import type { InquiryQueuePolicy } from "./InquirySyncQueue";
 import type { ContactInquiry } from "@/inquiries/repositories/ContactInquiryRepository";
 import { runCalculatorInquiryDatabaseOperation } from "@/inquiries/repositories/PostgresCalculatorInquiryDatabase";
 
@@ -16,7 +18,8 @@ interface ClaimedRow {
 export class ContactInquiryBitrix24SyncStore {
   constructor(private readonly run = runCalculatorInquiryDatabaseOperation) {}
 
-  async claim(id: string): Promise<{ inquiry: ContactInquiry; attempt: number } | null> {
+  async claim(id: string, inputPolicy?: InquiryQueuePolicy): Promise<{ inquiry: ContactInquiry; attempt: number } | null> {
+    const policy = resolveInquiryClaimPolicy(inputPolicy);
     const result = await this.run(pool => pool.query<ClaimedRow>(`
       update contact_inquiries
       set bitrix24_sync_status = 'processing',
@@ -29,9 +32,21 @@ export class ContactInquiryBitrix24SyncStore {
         and bitrix24_sync_status in ('pending', 'failed')
         and (bitrix24_next_retry_at is null or bitrix24_next_retry_at <= now())
         and coalesce(bitrix24_error, '') not like 'MANUAL_REVIEW_REQUIRED:%'
+      and ($2::timestamptz is null or (
+              received_at >= $2::timestamptz
+              and bitrix24_contact_id is null and bitrix24_deal_id is null
+              and bitrix24_sync_attempts >= 0 and bitrix24_sync_attempts < $3::integer
+              and left(coalesce(bitrix24_error, ''), length('MANUAL_REVIEW_REQUIRED:')) <> 'MANUAL_REVIEW_REQUIRED:'
+              and (
+                (bitrix24_sync_status = 'pending' and bitrix24_sync_attempts = 0 and coalesce(bitrix24_error, '') = '')
+                or (bitrix24_sync_status = 'failed' and bitrix24_sync_attempts > 0
+                    and bitrix24_next_retry_at is not null and bitrix24_next_retry_at <= now()
+                    and coalesce(bitrix24_error, '') <> '' and bitrix24_error = 'CRM_READ_FAILED')
+              )
+            ))
       returning id, received_at, customer_name, customer_email, customer_phone,
                 topic, customer_message, attribution, bitrix24_sync_attempts
-    `, [id]));
+    `, [id, policy?.notBefore ?? null, policy?.maxAttempts ?? null]));
     const row = result.rows[0];
     if (!row) return null;
     return {

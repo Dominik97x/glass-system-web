@@ -56,7 +56,7 @@ const list = (...items) => ({items:items.map(([ID,VALUE])=>({ID,VALUE}))});
 const contactFields = Object.fromEntries(['RODO_DATE','MARKETING_CONSENT','EXTERNAL_CONTACT_KEY'].map(k=>[C+k,{}]));
 contactFields[C+'PREFERRED_CHANNEL']=list(['47','E-mail']);
 contactFields[C+'RODO_SOURCE']=list(['59','Formularz kontaktowy']);
-const dealFields = Object.fromEntries(['WEB_INQUIRY_ID','LOCAL_LEAD_ID','SYNCED_AT','SYNC_ERROR'].map(k=>[D+k,{}]));
+const dealFields = Object.fromEntries(['WEB_INQUIRY_ID','LOCAL_LEAD_ID','SYNCED_AT','SYNC_ERROR','SOURCE_URL'].map(k=>[D+k,{}]));
 dealFields[D+'SYNC_STATUS']=list(['75','Zsynchronizowano']);
 dealFields[D+'PRODUCT_TYPE']=list(['125','Ogród zimowy'],['127','Zadaszenie tarasu']);
 
@@ -284,6 +284,51 @@ async function main() {
     await test('CRM_FLAG_WITH_LEGACY_DATABASE_OFF',async()=>{
       enableCrm(); process.env.CONTACT_INQUIRY_DATABASE_ENABLED='false'; expectedStored=false; await success();
       sends('internal','customer'); assert.equal(crmInvocations.length,0); assert.equal(await count(),0);
+    });
+    const campaign = {
+      landingPage:'https://moonglass.pl/ogrody-zimowe?utm_source=facebook&private=secret#section',
+      referrer:'https://www.facebook.com/example?private=secret',
+      utmSource:'facebook',utmMedium:'paid_social',utmCampaign:'winter_2026',
+      utmContent:'video_01',utmTerm:'winter_garden',fbclid:'fake-click-id'
+    };
+    await test('ATTRIBUTION_STORED_AND_MAPPED_TO_CRM',async()=>{
+      enableCrm(); await success({attribution:campaign});
+      const stored=(await row()).attribution;
+      assert.deepEqual(stored,{...campaign,landingPage:'https://moonglass.pl/ogrody-zimowe',referrer:'https://www.facebook.com/example'});
+      const fields=crmWrites().find(c=>c.method==='crm.item.add').payload.fields;
+      for(const key of ['utmSource','utmMedium','utmCampaign','utmContent','utmTerm']) assert.equal(fields[key],campaign[key]);
+      assert.equal(fields[D+'SOURCE_URL'],stored.landingPage);
+      assert.equal(fields.sourceId,'MG_WEB_FORM');
+      assert.ok(!JSON.stringify(fields).includes('private=secret'));
+      sends('internal','customer');
+    });
+    await test('ATTRIBUTION_ABSENT_STAYS_NULL',async()=>{
+      enableCrm(); await success(); assert.equal((await row()).attribution,null);
+      const fields=crmWrites().find(c=>c.method==='crm.item.add').payload.fields;
+      assert.ok(!('utmSource' in fields)); assert.ok(!(D+'SOURCE_URL' in fields));
+    });
+    await test('INVALID_ATTRIBUTION_DOES_NOT_BLOCK_INQUIRY',async()=>{
+      enableCrm(); await success({attribution:{...campaign,utmCampaign:'x'.repeat(256)}});
+      assert.equal((await row()).attribution,null); assert.equal((await row()).bitrix24_sync_status,'synced'); sends('internal','customer');
+    });
+    await test('ATTRIBUTION_REPLAY_PRESERVES_FIRST_RECORD',async()=>{
+      enableCrm(); await success({attribution:campaign});
+      await success({attribution:{...campaign,utmSource:'different'}}); await success();
+      assert.equal((await row()).attribution.utmSource,'facebook');
+      assert.equal(await count(),1); assert.equal(crmWrites().length,2); sends('internal','customer');
+    });
+    await test('UNSAFE_ATTRIBUTION_URLS_REMOVED',async()=>{
+      enableCrm(); await success({attribution:{...campaign,landingPage:'javascript:alert(1)',referrer:'https://user:pass@example.invalid/'}});
+      const stored=(await row()).attribution; assert.equal(stored.landingPage,''); assert.equal(stored.referrer,''); assert.equal(stored.utmSource,'facebook');
+      const fields=crmWrites().find(c=>c.method==='crm.item.add').payload.fields; assert.ok(!(D+'SOURCE_URL' in fields));
+    });
+    await test('ATTRIBUTION_INVALID_JSONB_TEXT_IGNORED',async()=>{
+      await success({attribution:{...campaign,utmCampaign:'bad'+String.fromCharCode(0)}});
+      assert.equal((await row()).attribution,null); sends('internal','customer');
+    });
+    await test('ATTRIBUTION_WITHOUT_CAMPAIGN_IGNORED',async()=>{
+      await success({attribution:{landingPage:campaign.landingPage,referrer:campaign.referrer,utmSource:'',utmMedium:'',utmCampaign:'',utmContent:'',utmTerm:'',fbclid:''}});
+      assert.equal((await row()).attribution,null); sends('internal','customer');
     });
     console.log('=== CONTACT ENDPOINT TESTS PASS ===');
     console.log('TOTAL PASSED:', passed);

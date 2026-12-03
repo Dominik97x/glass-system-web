@@ -1,3 +1,4 @@
+import type { InquiryQueuePolicy } from "./InquirySyncQueue";
 import generatedPricingSnapshot from "@/data/pricing/glass-system/published-pricing.generated.json";
 import type { StoredCalculatorInquiryLead } from "@/domain/StoredCalculatorInquiryLead";
 import {
@@ -116,13 +117,14 @@ export class CalculatorInquiryBitrix24SyncService {
   }
 
   async syncInquiry(
-    inquiryId: string
+    inquiryId: string,
+    inputPolicy?: InquiryQueuePolicy
   ): Promise<CalculatorInquiryBitrix24SyncResult> {
     if (!this.isEnabled()) {
       return { status: "skipped" };
     }
 
-    const inquiry = await this.store.claim(inquiryId);
+    const inquiry = await this.store.claim(inquiryId, inputPolicy);
     if (!inquiry) {
       return { status: "busy" };
     }
