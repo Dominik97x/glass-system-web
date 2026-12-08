@@ -233,6 +233,8 @@ function normalizeProtectedContactEmail(
 function getProtectedContactEmails(): Set<string> {
   const values = [
     process.env.CONTACT_FORM_FROM,
+    process.env.CALCULATOR_INQUIRY_REPLY_TO,
+    "biuro@moonglass.pl",
     process.env.CALCULATOR_INQUIRY_NOTIFICATION_FROM,
     ...(process.env.CONTACT_FORM_TO ?? "").split(","),
     ...(process.env.CALCULATOR_INQUIRY_NOTIFICATION_TO ?? "").split(","),

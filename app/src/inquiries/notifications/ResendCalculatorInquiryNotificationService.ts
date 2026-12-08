@@ -51,7 +51,7 @@ export class ResendCalculatorInquiryNotificationService
 
     const internalMessage = createCalculatorInquiryNotificationMessage(lead);
     const customerMessage = createCalculatorInquiryCustomerMessage(lead);
-    const businessReplyTo = this.config.to[0];
+    const businessReplyTo = process.env.CALCULATOR_INQUIRY_REPLY_TO?.trim() || this.config.to[0];
 
     const internalEmailPromise = this.sendEmail({
       to: this.config.to,
