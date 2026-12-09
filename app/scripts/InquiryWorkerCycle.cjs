@@ -45,7 +45,7 @@ async function inspectWorkerCycle(db) {
   if(r.state==='running'&&r.start_age>=20*60) alerts.push('WORKER_STALE_RUNNING');
   if(r.state==='idle'&&r.last_outcome==='never') alerts.push('WORKER_NEVER_RUN');
   if(r.last_outcome==='failed') alerts.push('WORKER_LAST_CYCLE_FAILED');
-  if(r.success_age!==null&&r.success_age>=20*60) alerts.push('WORKER_SUCCESS_OVERDUE');
+  if(r.success_age!==null&&r.success_age>=45*60) alerts.push('WORKER_SUCCESS_OVERDUE');
   if(r.state==='running'&&r.success_age===null&&r.start_age>=20*60) alerts.push('WORKER_NO_SUCCESS');
   if(a.rows[0].state!=='idle') alerts.push('ALERT_DELIVERY_NOT_IDLE');
   return {status:alerts.length?'ATTENTION':'OK',workerState:r.state,lastOutcome:r.last_outcome,

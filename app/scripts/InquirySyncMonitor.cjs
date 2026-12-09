@@ -24,6 +24,12 @@ function classifyAlerts(snapshot) {
       add(`EMAIL_${channel.toUpperCase()}_${key.replace(/([a-z])([A-Z])/g,'$1_$2').toUpperCase()}`, email[key]);
     }
   }
+  const notification=snapshot.calculatorNotifications;
+  add('CALCULATOR_EMAIL_CUSTOMER_NOT_CONFIRMED', notification.customerNotConfirmed);
+  add('CALCULATOR_EMAIL_INTERNAL_NOT_CONFIRMED', notification.internalNotConfirmed);
+  add('CALCULATOR_EMAIL_BOTH_NOT_CONFIRMED', notification.bothNotConfirmed);
+  add('CALCULATOR_EMAIL_OTHER_FAILURE', notification.otherFailure);
+  add('CALCULATOR_EMAIL_OLD_PENDING', notification.oldPending);
   return alerts;
 }
 
@@ -67,6 +73,43 @@ async function inspectInquiryHealth(client, input) {
       from contact_inquiries where received_at >= $1::timestamptz`,[policy.notBefore]);
     snapshot.emails[channel] = {failed:count(row?.failed),manualReview:count(row?.manualReview),oldPending:count(row?.oldPending),oldSending:count(row?.oldSending)};
   }
+  // Calculator notification results are aggregated and never retried here.
+  const {rows:[notification]} = await client.query(`select
+      count(*) filter(
+        where notification_status='failed'
+        and notification_error='CUSTOMER_EMAIL_NOT_CONFIRMED'
+      )::integer as "customerNotConfirmed",
+      count(*) filter(
+        where notification_status='failed'
+        and notification_error='INTERNAL_EMAIL_NOT_CONFIRMED'
+      )::integer as "internalNotConfirmed",
+      count(*) filter(
+        where notification_status='failed'
+        and notification_error='BOTH_EMAILS_NOT_CONFIRMED'
+      )::integer as "bothNotConfirmed",
+      count(*) filter(
+        where notification_status='failed'
+        and coalesce(notification_error,'') not in (
+          'CUSTOMER_EMAIL_NOT_CONFIRMED',
+          'INTERNAL_EMAIL_NOT_CONFIRMED',
+          'BOTH_EMAILS_NOT_CONFIRMED'
+        )
+      )::integer as "otherFailure",
+      count(*) filter(
+        where notification_status='pending'
+        and received_at<now()-interval '15 minutes'
+      )::integer as "oldPending"
+      from calculator_inquiries
+      where received_at >= $1::timestamptz`, [policy.notBefore]);
+
+  snapshot.calculatorNotifications = {
+    customerNotConfirmed:count(notification?.customerNotConfirmed),
+    internalNotConfirmed:count(notification?.internalNotConfirmed),
+    bothNotConfirmed:count(notification?.bothNotConfirmed),
+    otherFailure:count(notification?.otherFailure),
+    oldPending:count(notification?.oldPending)
+  };
+
   const alerts=classifyAlerts(snapshot);
   return {status:alerts.length?'ATTENTION':'OK',...snapshot,alerts};
 }
@@ -85,4 +128,20 @@ function planAlertDelivery(alerts, lastAcknowledged, nowMs) {
     return alert.count>count(previous.count) || nowMs-previous.acknowledgedAt>=6*60*60*1000;
   });
 }
-module.exports={inspectInquiryHealth,classifyAlerts,planAlertDelivery};
+async function inspectOperationalHealth(client, input) {
+  const {inspectWorkerCycle}=require('./InquiryWorkerCycle.cjs');
+  const health=await inspectInquiryHealth(client,input);
+  const cycle=await inspectWorkerCycle(client);
+
+  const alerts=[
+    ...health.alerts,
+    ...cycle.alerts.map(code=>({code,count:1}))
+  ];
+
+  return {
+    status:alerts.length?'ATTENTION':'OK',
+    alerts
+  };
+}
+
+module.exports={inspectInquiryHealth,inspectOperationalHealth,classifyAlerts,planAlertDelivery};

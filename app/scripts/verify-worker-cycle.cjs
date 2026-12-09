@@ -23,7 +23,8 @@ async function main(){
   pass('PARALLEL_CYCLE_SKIPPED');
   const prev=(await state()).last_success_at;
   assert.equal((await run(async()=>({aborted:true}))).status,'failed');assert.deepEqual((await state()).last_success_at,prev);assert.ok((await inspect()).alerts.includes('WORKER_LAST_CYCLE_FAILED'));pass('ABORTED_CYCLE_RECORDED');
-  await run();await db.exec("update inquiry_worker_cycle_state set last_success_at=now()-interval '21 minutes'");assert.ok((await inspect()).alerts.includes('WORKER_SUCCESS_OVERDUE'));pass('MISSED_CYCLES_REPORTED');
+  await run();await db.exec("update inquiry_worker_cycle_state set last_success_at=now()-interval '44 minutes'");assert.ok(!(await inspect()).alerts.includes('WORKER_SUCCESS_OVERDUE'));pass('SCHEDULE_GRACE_PERIOD_NO_FALSE_ALERT');
+   await db.exec("update inquiry_worker_cycle_state set last_success_at=now()-interval '46 minutes'");assert.ok((await inspect()).alerts.includes('WORKER_SUCCESS_OVERDUE'));pass('MISSED_CYCLES_REPORTED');
   await reset();await assert.rejects(()=>run(async()=>{throw Error('CRASH_SIMULATION');}),/WORKER_CYCLE_REVIEW_REQUIRED/);assert.equal((await state()).state,'running');pass('UNEXPECTED_EXCEPTION_RETAINS_LOCK');
   await db.exec("update inquiry_worker_cycle_state set started_at=now()-interval '21 minutes'");assert.ok((await inspect()).alerts.includes('WORKER_STALE_RUNNING'));assert.equal((await run()).status,'busy');pass('STALE_LOCK_NEVER_RECLAIMED');
   await db.exec(migration);assert.equal((await state()).state,'running');pass('MIGRATION_RERUN_RETAINS_LOCK');

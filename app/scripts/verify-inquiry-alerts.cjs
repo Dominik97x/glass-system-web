@@ -40,6 +40,93 @@ async function main(){
     await reset();const lostCommit={query:async(sql,p)=>{const r=await client.query(sql,p);if(sql==='COMMIT')throw new Error('COMMIT_ACK_LOST');return r;}};
     await assert.rejects(()=>deliverInquiryAlerts(lostCommit,{inspect,send,clock:()=>now}));assert.equal((await state()).state,'sending');assert.equal(sends,6);pass('LOST_CLAIM_ACK_NEVER_SENDS');
     await reset();await assert.rejects(()=>run({inspect:async()=>({status:'OK',alerts:[a]})}),/ALERT_REPORT_INVALID/);assert.equal((await state()).state,'idle');assert.equal(sends,6);pass('INVALID_REPORT_FAILS_CLOSED');
+    await reset();
+
+    const {inspectOperationalHealth}=require('./InquirySyncMonitor.cjs');
+    const {runExclusiveWorkerCycle}=require('./InquiryWorkerCycle.cjs');
+
+    for(const migration of [
+      '005_create_contact_inquiries.sql',
+      '006_create_crm_contact_identity_guard.sql',
+      '008_create_inquiry_worker_cycle_state.sql'
+    ]) {
+      await db.exec(fs.readFileSync('../database/'+migration,'utf8'));
+    }
+
+    await db.exec(`create table calculator_inquiries
+      (like contact_inquiries including defaults);
+      alter table calculator_inquiries
+      add primary key(id),
+      add column status text not null default 'new',
+      add column quote_snapshot jsonb not null default '{}'::jsonb,
+      add column notification_status text not null default 'disabled',
+      add column notification_error text`);
+
+    const policy={
+      notBefore:'2026-12-01T00:00:00Z',
+      maxAttempts:5,
+      limit:5
+    };
+
+    const operational=()=>inspectOperationalHealth(client,policy);
+
+    assert.deepEqual((await operational()).alerts,[
+      {code:'WORKER_NEVER_RUN',count:1}
+    ]);
+
+    await runExclusiveWorkerCycle(client,async()=>({aborted:false}));
+    assert.equal((await operational()).status,'OK');
+
+    pass('OPERATIONAL_MONITOR_REPORTS_WORKER_STATE');
+
+    await db.exec("update inquiry_worker_cycle_state set last_success_at=now()-interval '46 minutes'");
+
+    await db.query(`insert into calculator_inquiries
+      (id,received_at,customer_name,customer_email,customer_phone,
+       topic,customer_message,bitrix24_sync_status)
+      values($1,$2,'Test','test@example.invalid',
+      '123456789','general','Test','not_configured')`,
+      ['inq_alert_test','2026-12-02T00:00:00Z']);
+
+    const expected=[
+      'CALCULATOR_RECENT_NOT_CONFIGURED',
+      'WORKER_SUCCESS_OVERDUE'
+    ];
+
+    assert.deepEqual(
+      (await operational()).alerts.map(a=>a.code).sort(),
+      expected
+    );
+
+    let operationalSends=0;
+
+    const deliverOperational=()=>deliverInquiryAlerts(client,{
+      inspect:operational,
+      send:async selected=>{
+        operationalSends++;
+        assert.deepEqual(selected.map(a=>a.code).sort(),expected);
+        return 'simulated-operational-alert';
+      }
+    });
+
+    assert.equal((await deliverOperational()).delivery,'accepted');
+    assert.equal((await deliverOperational()).delivery,'not_needed');
+    assert.equal(operationalSends,1);
+
+    pass('WORKER_AND_QUEUE_ALERTS_DELIVERED_ONCE');
+
+    await db.exec('delete from inquiry_worker_cycle_state where singleton=1');
+
+    await assert.rejects(
+      ()=>deliverOperational(),
+      /WORKER_CYCLE_STATE_MISSING/
+    );
+
+    assert.equal(operationalSends,1);
+    assert.equal((await state()).state,'idle');
+
+    pass('MISSING_WORKER_STATE_FAILS_CLOSED');
+
     console.log('=== INQUIRY ALERT TESTS PASS ===');console.log('TOTAL PASSED:',passed);
   }finally{await db.close();console.log('TEMPORARY_DATABASE_CLOSED');}
 }
