@@ -3,11 +3,7 @@ import { CompositeCalculatorInquiryNotificationService } from "./CompositeCalcul
 import { ConsoleCalculatorInquiryNotificationService } from "./ConsoleCalculatorInquiryNotificationService";
 import { ResendCalculatorInquiryNotificationService } from "./ResendCalculatorInquiryNotificationService";
 
-type CalculatorInquiryNotificationMode =
-  | "disabled"
-  | "console"
-  | "resend"
-  | "console_and_resend";
+import { getCalculatorInquiryNotificationMode } from "./CalculatorInquiryNotificationStatus";
 
 export function createCalculatorInquiryNotificationService(): CalculatorInquiryNotificationService {
   const mode = getCalculatorInquiryNotificationMode();
@@ -28,23 +24,4 @@ export function createCalculatorInquiryNotificationService(): CalculatorInquiryN
   }
 
   return new ConsoleCalculatorInquiryNotificationService();
-}
-
-function getCalculatorInquiryNotificationMode(): CalculatorInquiryNotificationMode {
-  const fallbackMode: CalculatorInquiryNotificationMode =
-    process.env.NODE_ENV === "production" ? "disabled" : "console";
-
-  const value =
-    process.env.CALCULATOR_INQUIRY_NOTIFICATIONS ?? fallbackMode;
-
-  if (
-    value === "disabled" ||
-    value === "console" ||
-    value === "resend" ||
-    value === "console_and_resend"
-  ) {
-    return value;
-  }
-
-  throw new Error(`Invalid CALCULATOR_INQUIRY_NOTIFICATIONS value: ${value}`);
 }

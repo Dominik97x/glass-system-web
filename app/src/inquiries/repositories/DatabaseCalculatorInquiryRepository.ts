@@ -6,6 +6,8 @@ import type {
 } from "@/domain/StoredCalculatorInquiryLead";
 import type { QuoteSnapshot } from "@/lib/quote-snapshot";
 import type { CalculatorInquiryRepository } from "./CalculatorInquiryRepository";
+import { getCalculatorInquiryNotificationMode, isCalculatorInquiryEmailEnabled } from "../notifications/CalculatorInquiryNotificationStatus";
+import type { CalculatorInquiryNotificationOutcome } from "../notifications/CalculatorInquiryNotificationStatus";
 import { runCalculatorInquiryDatabaseOperation } from "./PostgresCalculatorInquiryDatabase";
 
 export interface CalculatorInquiryDatabaseRow {
@@ -95,6 +97,22 @@ export class DatabaseCalculatorInquiryRepository
         ]
       )
     );
+  }
+
+  async recordNotificationOutcome(id: string, outcome: CalculatorInquiryNotificationOutcome): Promise<void> {
+    const result = await runCalculatorInquiryDatabaseOperation((pool) =>
+      pool.query(
+        `
+          update calculator_inquiries
+          set notification_status = $2, notification_error = $3
+          where id = $1
+            and (notification_status = 'pending'
+              or (notification_status = $2 and notification_error is not distinct from $3))
+        `,
+        [id, outcome.status, outcome.error]
+      )
+    );
+    if (result.rowCount !== 1) throw new Error("NOTIFICATION_STATUS_NOT_UPDATED");
   }
 
   async findAll(): Promise<StoredCalculatorInquiryLead[]> {
@@ -235,11 +253,5 @@ function getInitialBitrix24SyncStatus(): Bitrix24SyncStatus {
 }
 
 function getInitialNotificationStatus(): string {
-  const mode = process.env.CALCULATOR_INQUIRY_NOTIFICATIONS ?? "console";
-
-  if (mode === "disabled") {
-    return "disabled";
-  }
-
-  return "pending";
+  return isCalculatorInquiryEmailEnabled(getCalculatorInquiryNotificationMode()) ? "pending" : "disabled";
 }

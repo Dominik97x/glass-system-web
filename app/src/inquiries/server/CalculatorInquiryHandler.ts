@@ -6,6 +6,7 @@ import type {
   CalculatorInquiryNotificationService,
 } from "../notifications/CalculatorInquiryNotificationService";
 import { createCalculatorInquiryNotificationService } from "../notifications/CalculatorInquiryNotificationServiceFactory";
+import { getCalculatorInquiryNotificationMode, isCalculatorInquiryEmailEnabled, resolveCalculatorInquiryNotificationOutcome } from "../notifications/CalculatorInquiryNotificationStatus";
 import type { CalculatorInquiryRepository } from "../repositories/CalculatorInquiryRepository";
 import { CalculatorInquiryBitrix24SyncService } from "../sync/CalculatorInquiryBitrix24SyncService";
 import { CalculatorInquiryQuoteService } from "./CalculatorInquiryQuoteService";
@@ -38,6 +39,7 @@ export class CalculatorInquiryHandler {
     await this.repository.save(storedLead);
 
     const notificationResult = await this.notifySafely(storedLead);
+    await this.recordNotificationOutcomeSafely(storedLead.id, notificationResult);
 
     await this.syncBitrix24Safely(storedLead.id);
 
@@ -52,6 +54,20 @@ export class CalculatorInquiryHandler {
       totalGross: websiteTotalGross,
       customerEmailSent: notificationResult.customerEmailSent,
     };
+  }
+
+  private async recordNotificationOutcomeSafely(
+    inquiryId: string,
+    result: CalculatorInquiryNotificationResult
+  ): Promise<void> {
+    try {
+      if (!this.repository.recordNotificationOutcome ||
+          !isCalculatorInquiryEmailEnabled(getCalculatorInquiryNotificationMode())) return;
+      await this.repository.recordNotificationOutcome(inquiryId, resolveCalculatorInquiryNotificationOutcome(result));
+    } catch {
+      // Do not resend email or prevent CRM synchronization when status persistence fails.
+      console.error("Calculator inquiry notification status persistence failed:", { inquiryId });
+    }
   }
 
   private async syncBitrix24Safely(inquiryId: string): Promise<void> {
