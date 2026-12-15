@@ -49,8 +49,20 @@ async function main(): Promise<void> {
     id: dealId,
   });
 
+  const categories = await client.call<{ categories?: { id?: number | string; name?: string }[] }>(
+    "crm.category.list", { entityTypeId: 2 }
+  );
+  const sales = (categories.categories ?? []).filter((item) => item.name?.trim() === "01 Sprzedaż z pomiarem");
+  const categoryId = String(deal.CATEGORY_ID ?? deal.categoryId ?? "");
+  if (sales.length !== 1 || !/^\d+$/.test(String(sales[0].id ?? "")) || !/^\d+$/.test(categoryId)) {
+    throw new Error("Cannot resolve sales category safely.");
+  }
+  if (Number(categoryId) !== Number(sales[0].id)) {
+    console.log("Brak zapisu: poza lejkiem sprzedazy.");
+    return;
+  }
   const statuses = await client.call<BitrixStatus[]>("crm.status.list", {
-    filter: { ENTITY_ID: "DEAL_STAGE" },
+    filter: { ENTITY_ID: Number(categoryId) === 0 ? "DEAL_STAGE" : `DEAL_STAGE_${Number(categoryId)}` },
   });
 
   const stages: DealStageSnapshot[] = statuses.map((item) => ({
@@ -60,11 +72,11 @@ async function main(): Promise<void> {
     semantics: String(item.SEMANTICS ?? ""),
   }));
 
-  const actualTotalGross = parsePositiveMoney(
+  const actualTotalGross = parseNonNegativeMoney(
     deal.OPPORTUNITY ?? deal.opportunity,
     dealId
   );
-  const currency = String(deal.CURRENCY_ID ?? deal.currencyId ?? "PLN");
+  const currency = String(deal.CURRENCY_ID ?? deal.currencyId ?? "");
   const actualStageId = String(deal.STAGE_ID ?? deal.stageId ?? "");
   const actualContractDate = deal[PAYMENT_SCHEDULE_FIELDS.contractDate];
 
@@ -74,7 +86,7 @@ async function main(): Promise<void> {
 
   const totalGross =
     simulateTotalRaw !== undefined
-      ? parsePositiveMoney(simulateTotalRaw, dealId)
+      ? parseNonNegativeMoney(simulateTotalRaw, dealId)
       : actualTotalGross;
 
   const contractDate =
@@ -88,6 +100,10 @@ async function main(): Promise<void> {
     currency,
     stageId,
     contractDate,
+    paidAmount: deal[PAYMENT_SCHEDULE_FIELDS.paidAmount],
+    projectPaid: deal[PAYMENT_SCHEDULE_FIELDS.projectPaid],
+    manualOpportunity: deal.IS_MANUAL_OPPORTUNITY,
+    remainingAmount: deal[PAYMENT_SCHEDULE_FIELDS.remainingAmount],
     advancePercent: deal[PAYMENT_SCHEDULE_FIELDS.advancePercent],
     advanceAmount: deal[PAYMENT_SCHEDULE_FIELDS.advanceAmount],
     stage2Amount: deal[PAYMENT_SCHEDULE_FIELDS.stage2Amount],
@@ -141,15 +157,16 @@ async function main(): Promise<void> {
     return;
   }
 
-  await client.call("crm.deal.update", {
+  const updated = await client.call<boolean>("crm.deal.update", {
     id: dealId,
     fields: decision.fieldsToUpdate,
   });
+  if (updated !== true) throw new Error("Bitrix24 did not confirm deal update.");
 
   console.log();
   console.log(`Harmonogram 30/50/20 zaktualizowano w Dealu #${dealId}.`);
   console.log(
-    "Pole „Pozostało do zapłaty” NIE zostało zmienione przez ten mechanizm."
+    "Zaktualizowano planowane 70%. Faktyczne wplaty i saldo bez zmian."
   );
 }
 
@@ -270,13 +287,12 @@ function normalizeSimulatedContractDate(value: string): string | undefined {
   return normalized;
 }
 
-function parsePositiveMoney(value: unknown, dealId: number): number {
-  const parsed = Number(
-    String(value ?? "").replace(/\s/g, "").replace(",", ".")
-  );
-  if (!Number.isFinite(parsed) || parsed <= 0) {
+function parseNonNegativeMoney(value: unknown, dealId: number): number {
+  const raw = String(value ?? "").replace(/\s/g, "").replace(",", ".");
+  const parsed = /^\d+(?:\.\d+)?$/.test(raw) ? Number(raw) : NaN;
+  if (!Number.isFinite(parsed) || parsed < 0) {
     throw new Error(
-      `Deal #${dealId} nie ma prawidłowej dodatniej wartości OPPORTUNITY: ${String(value)}`
+      `Deal #${dealId} nie ma prawidłowej nieujemnej wartości OPPORTUNITY: ${String(value)}`
     );
   }
   return parsed;

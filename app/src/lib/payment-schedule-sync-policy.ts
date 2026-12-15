@@ -5,10 +5,13 @@ import {
 } from "./payment-schedule";
 
 export const PAYMENT_SCHEDULE_TRIGGER_STAGE_NAME =
-  "Proforma / umowa wysłana";
+  "Nowe zapytanie";
 
 export const PAYMENT_SCHEDULE_FIELDS = {
   contractDate: "UF_CRM_DEAL_MG_CONTRACT_DATE",
+  paidAmount: "UF_CRM_DEAL_MG_PAID_AMOUNT",
+  projectPaid: "UF_CRM_DEAL_MG_PROJECT_PAID",
+  remainingAmount: "UF_CRM_DEAL_MG_REMAINING_AMOUNT",
   advancePercent: "UF_CRM_DEAL_MG_ADVANCE_PERCENT",
   advanceAmount: "UF_CRM_DEAL_MG_ADVANCE_AMOUNT",
   stage2Amount: "UF_CRM_DEAL_MG_PAYMENT_STAGE2_AMOUNT",
@@ -28,6 +31,10 @@ export interface PaymentScheduleSyncInput {
   currency: string;
   stageId: string;
   contractDate?: unknown;
+  paidAmount?: unknown;
+  projectPaid?: unknown;
+  manualOpportunity?: unknown;
+  remainingAmount?: unknown;
   advancePercent?: unknown;
   advanceAmount?: unknown;
   stage2Amount?: unknown;
@@ -38,6 +45,13 @@ export interface PaymentScheduleSyncInput {
 export type PaymentScheduleSyncAction =
   | "before_trigger_stage"
   | "closed_stage"
+  | "unknown_stage_semantics"
+  | "missing_safety_data"
+  | "frozen_by_payment"
+  | "frozen_by_paid_project"
+  | "invalid_payment_data"
+  | "manual_opportunity"
+  | "zero_total"
   | "frozen_by_contract_date"
   | "up_to_date"
   | "needs_update";
@@ -55,12 +69,14 @@ export interface PaymentScheduleSyncDecision {
     advanceAmount: number;
     stage2Amount: number;
     stage3Amount: number;
+    remainingAmount: number;
   };
   current: {
     advancePercent: number | null;
     advanceAmount: number | null;
     stage2Amount: number | null;
     stage3Amount: number | null;
+    remainingAmount: number | null;
   };
   fieldsToUpdate: Record<string, unknown>;
 }
@@ -68,9 +84,9 @@ export interface PaymentScheduleSyncDecision {
 export function evaluatePaymentScheduleSync(
   input: PaymentScheduleSyncInput
 ): PaymentScheduleSyncDecision {
-  if (!Number.isFinite(input.totalGross) || input.totalGross <= 0) {
+  if (!Number.isFinite(input.totalGross) || input.totalGross < 0) {
     throw new Error(
-      `Deal #${input.dealId} nie ma prawidłowej dodatniej wartości brutto.`
+      `Deal #${input.dealId} nie ma prawidłowej nieujemnej wartości brutto.`
     );
   }
 
@@ -92,13 +108,15 @@ export function evaluatePaymentScheduleSync(
     advanceAmount: schedule.stage1Amount,
     stage2Amount: schedule.stage2Amount,
     stage3Amount: schedule.stage3Amount,
+    remainingAmount: schedule.remainingAfterStage1,
   };
 
   const current = {
     advancePercent: parseNumber(input.advancePercent),
-    advanceAmount: parseBitrixMoneyAmount(input.advanceAmount),
-    stage2Amount: parseBitrixMoneyAmount(input.stage2Amount),
-    stage3Amount: parseBitrixMoneyAmount(input.stage3Amount),
+    advanceAmount: parseBitrixMoneyAmount(input.advanceAmount, currency),
+    stage2Amount: parseBitrixMoneyAmount(input.stage2Amount, currency),
+    stage3Amount: parseBitrixMoneyAmount(input.stage3Amount, currency),
+    remainingAmount: parseBitrixMoneyAmount(input.remainingAmount, currency),
   };
 
   const frozen = hasValue(input.contractDate);
@@ -138,6 +156,31 @@ export function evaluatePaymentScheduleSync(
     };
   }
 
+  const skip = (action: PaymentScheduleSyncAction): PaymentScheduleSyncDecision => ({
+    ...base, action, fieldsToUpdate: {},
+  });
+
+  if (!["", "P"].includes(stage.semantics)) {
+    return skip("unknown_stage_semantics");
+  }
+  // Missing API fields are not evidence of an unpaid, unsigned deal.
+  if ([input.contractDate, input.paidAmount, input.projectPaid,
+       input.manualOpportunity, input.remainingAmount].some((value) => value === undefined)) {
+    return skip("missing_safety_data");
+  }
+  if (isTrueFlag(input.projectPaid)) return skip("frozen_by_paid_project");
+  if (!isFalseFlag(input.projectPaid) && input.projectPaid !== null && input.projectPaid !== "") {
+    return skip("invalid_payment_data");
+  }
+  if (input.paidAmount !== null && input.paidAmount !== "") {
+    const paid = parseBitrixMoneyAmount(input.paidAmount, currency);
+    if (paid === null) return skip("invalid_payment_data");
+    if (paid !== 0) return skip("frozen_by_payment");
+  }
+  // Only an explicitly automatic deal amount is eligible for writes.
+  if (!isFalseFlag(input.manualOpportunity)) return skip("manual_opportunity");
+  if (schedule.totalGross === 0) return skip("zero_total");
+
   if (isScheduleEqual(current, expected)) {
     return {
       ...base,
@@ -163,6 +206,10 @@ export function evaluatePaymentScheduleSync(
         expected.stage3Amount,
         currency
       ),
+      [PAYMENT_SCHEDULE_FIELDS.remainingAmount]: formatBitrixMoney(
+        expected.remainingAmount,
+        currency
+      ),
     },
   };
 }
@@ -186,7 +233,8 @@ function isScheduleEqual(
     numbersEqual(current.advancePercent, expected.advancePercent) &&
     numbersEqual(current.advanceAmount, expected.advanceAmount) &&
     numbersEqual(current.stage2Amount, expected.stage2Amount) &&
-    numbersEqual(current.stage3Amount, expected.stage3Amount)
+    numbersEqual(current.stage3Amount, expected.stage3Amount) &&
+    numbersEqual(current.remainingAmount, expected.remainingAmount)
   );
 }
 
@@ -201,10 +249,21 @@ function parseNumber(value: unknown): number | null {
   return Number.isFinite(parsed) ? parsed : null;
 }
 
-function parseBitrixMoneyAmount(value: unknown): number | null {
-  if (value === null || value === undefined || value === "") return null;
-  const raw = String(value).split("|")[0];
+function parseBitrixMoneyAmount(value: unknown, currency: string): number | null {
+  if (typeof value !== "string" && typeof value !== "number") return null;
+  const parts = String(value).split("|");
+  if (parts.length > 2 || (parts.length === 2 && parts[1].trim().toUpperCase() !== currency)) return null;
+  const raw = parts[0].replace(/\s/g, "");
+  if (!/^[+-]?\d+(?:[.,]\d+)?$/.test(raw)) return null;
   return parseNumber(raw);
+}
+
+function isFalseFlag(value: unknown): boolean {
+  return value === false || value === 0 || value === "0" || value === "N";
+}
+
+function isTrueFlag(value: unknown): boolean {
+  return value === true || value === 1 || value === "1" || value === "Y";
 }
 
 function normalizeCurrency(value: string): string {

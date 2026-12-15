@@ -5,7 +5,7 @@ import {
   PAYMENT_SCHEDULE_FIELDS,
   type DealStageSnapshot,
   type PaymentScheduleSyncDecision,
-} from "@/lib/payment-schedule-sync-policy";
+} from "../../lib/payment-schedule-sync-policy";
 
 interface BitrixEnvelope<TResult> {
   result?: TResult;
@@ -27,10 +27,14 @@ export interface Bitrix24PaymentScheduleSyncResult {
   dealId: number;
   applied: boolean;
   skippedOutsideSalesPipeline: boolean;
+  skippedChangedBeforeWrite?: boolean;
   salesPipelineName: string;
   categoryId: number;
   decision?: PaymentScheduleSyncDecision;
 }
+
+// Serialize writes for the same deal within this Node process only.
+const dealQueues = new Map<number, Promise<void>>();
 
 export class Bitrix24PaymentScheduleSyncService {
   constructor(
@@ -41,6 +45,18 @@ export class Bitrix24PaymentScheduleSyncService {
   async syncDeal(
     dealId: number,
     options: { apply: boolean }
+  ): Promise<Bitrix24PaymentScheduleSyncResult> {
+    if (!options.apply) return this.syncOnce(dealId, options);
+    const previous = dealQueues.get(dealId) ?? Promise.resolve();
+    const operation = previous.then(() => this.syncOnce(dealId, options));
+    const tail = operation.then(() => undefined, () => undefined);
+    dealQueues.set(dealId, tail);
+    try { return await operation; }
+    finally { if (dealQueues.get(dealId) === tail) dealQueues.delete(dealId); }
+  }
+
+  private async syncOnce(
+    dealId: number, options: { apply: boolean }
   ): Promise<Bitrix24PaymentScheduleSyncResult> {
     const deal = await this.getDeal(dealId);
     const categoryId = parseCategoryId(deal.CATEGORY_ID ?? deal.categoryId);
@@ -57,11 +73,11 @@ export class Bitrix24PaymentScheduleSyncService {
     }
 
     const stages = await this.getStages(categoryId);
-    const totalGross = parsePositiveMoney(
+    const totalGross = parseNonNegativeMoney(
       deal.OPPORTUNITY ?? deal.opportunity,
       dealId
     );
-    const currency = String(deal.CURRENCY_ID ?? deal.currencyId ?? "PLN");
+    const currency = String(deal.CURRENCY_ID ?? deal.currencyId ?? "");
     const stageId = String(deal.STAGE_ID ?? deal.stageId ?? "");
 
     const decision = evaluatePaymentScheduleSync({
@@ -70,6 +86,10 @@ export class Bitrix24PaymentScheduleSyncService {
       currency,
       stageId,
       contractDate: deal[PAYMENT_SCHEDULE_FIELDS.contractDate],
+      paidAmount: deal[PAYMENT_SCHEDULE_FIELDS.paidAmount],
+      projectPaid: deal[PAYMENT_SCHEDULE_FIELDS.projectPaid],
+      manualOpportunity: deal.IS_MANUAL_OPPORTUNITY,
+      remainingAmount: deal[PAYMENT_SCHEDULE_FIELDS.remainingAmount],
       advancePercent: deal[PAYMENT_SCHEDULE_FIELDS.advancePercent],
       advanceAmount: deal[PAYMENT_SCHEDULE_FIELDS.advanceAmount],
       stage2Amount: deal[PAYMENT_SCHEDULE_FIELDS.stage2Amount],
@@ -78,6 +98,16 @@ export class Bitrix24PaymentScheduleSyncService {
     });
 
     if (options.apply && decision.action === "needs_update") {
+      // Re-read immediately before writing. Bitrix has no atomic compare-and-set
+      // here: this reduces, but does not eliminate, the race with external edits.
+      const fresh = await this.getDeal(dealId);
+      if (snapshot(deal) !== snapshot(fresh)) {
+        return {
+          dealId, applied: false, skippedOutsideSalesPipeline: false,
+          skippedChangedBeforeWrite: true,
+          salesPipelineName: this.config.salesPipelineName, categoryId,
+        };
+      }
       await this.updateDeal(dealId, decision.fieldsToUpdate);
 
       return {
@@ -120,17 +150,17 @@ export class Bitrix24PaymentScheduleSyncService {
     });
 
     const categories = response.result?.categories ?? [];
-    const target = categories.find(
+    const targets = categories.filter(
       (item) => item.name?.trim() === this.config.salesPipelineName.trim()
     );
 
-    if (!target) {
+    if (targets.length !== 1) {
       throw new Error(
         `Nie znaleziono lejka „${this.config.salesPipelineName}” w Bitrix24.`
       );
     }
 
-    return parseCategoryId(target.id);
+    return parseCategoryId(targets[0].id);
   }
 
   private async getStages(categoryId: number): Promise<DealStageSnapshot[]> {
@@ -156,33 +186,43 @@ export class Bitrix24PaymentScheduleSyncService {
     dealId: number,
     fields: Record<string, unknown>
   ): Promise<void> {
-    await this.client.call<BitrixEnvelope<boolean>>("crm.deal.update", {
+    const response = await this.client.call<BitrixEnvelope<boolean>>("crm.deal.update", {
       id: dealId,
       fields,
     });
+    if (response.result !== true) throw new Error("Bitrix24 did not confirm deal update.");
   }
 }
 
 function parseCategoryId(value: unknown): number {
-  const parsed = Number(value ?? 0);
+  if (value === null || value === undefined || value === "") throw new Error("Missing CATEGORY_ID.");
+  const parsed = Number(value);
   if (!Number.isInteger(parsed) || parsed < 0) {
     throw new Error(`Nieprawidłowe CATEGORY_ID: ${String(value)}`);
   }
   return parsed;
 }
 
-function parsePositiveMoney(value: unknown, dealId: number): number {
-  const parsed = Number(
-    String(value ?? "").replace(/\s/g, "").replace(",", ".")
-  );
+function parseNonNegativeMoney(value: unknown, dealId: number): number {
+  const raw = String(value ?? "").replace(/\s/g, "").replace(",", ".");
+  const parsed = /^\d+(?:\.\d+)?$/.test(raw) ? Number(raw) : NaN;
 
-  if (!Number.isFinite(parsed) || parsed <= 0) {
+  if (!Number.isFinite(parsed) || parsed < 0) {
     throw new Error(
-      `Deal #${dealId} nie ma prawidłowej dodatniej wartości OPPORTUNITY: ${String(
+      `Deal #${dealId} nie ma prawidłowej nieujemnej wartości OPPORTUNITY: ${String(
         value
       )}`
     );
   }
 
   return parsed;
+}
+
+function snapshot(deal: Record<string, unknown>): string {
+  return JSON.stringify([
+    deal.CATEGORY_ID ?? deal.categoryId, deal.STAGE_ID ?? deal.stageId,
+    deal.OPPORTUNITY ?? deal.opportunity, deal.CURRENCY_ID ?? deal.currencyId,
+    deal.IS_MANUAL_OPPORTUNITY, deal.DATE_MODIFY,
+    ...Object.values(PAYMENT_SCHEDULE_FIELDS).map((field) => deal[field]),
+  ].map((value) => value === undefined ? { missing: true } : { value }));
 }
