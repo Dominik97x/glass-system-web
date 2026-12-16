@@ -109,6 +109,36 @@ export class Bitrix24PaymentScheduleSyncService {
         };
       }
       await this.updateDeal(dealId, decision.fieldsToUpdate);
+      // A successful API response is not proof that all fields were persisted.
+      // Never replay the write when verification fails.
+      try {
+        const persisted = await this.getDeal(dealId);
+        const verified = evaluatePaymentScheduleSync({
+          dealId,
+          totalGross: parseNonNegativeMoney(persisted.OPPORTUNITY ?? persisted.opportunity, dealId),
+          currency: String(persisted.CURRENCY_ID ?? persisted.currencyId ?? ""),
+          stageId: String(persisted.STAGE_ID ?? persisted.stageId ?? ""),
+          contractDate: persisted[PAYMENT_SCHEDULE_FIELDS.contractDate],
+          paidAmount: persisted[PAYMENT_SCHEDULE_FIELDS.paidAmount],
+          projectPaid: persisted[PAYMENT_SCHEDULE_FIELDS.projectPaid],
+          manualOpportunity: persisted.IS_MANUAL_OPPORTUNITY,
+          remainingAmount: persisted[PAYMENT_SCHEDULE_FIELDS.remainingAmount],
+          advancePercent: persisted[PAYMENT_SCHEDULE_FIELDS.advancePercent],
+          advanceAmount: persisted[PAYMENT_SCHEDULE_FIELDS.advanceAmount],
+          stage2Amount: persisted[PAYMENT_SCHEDULE_FIELDS.stage2Amount],
+          stage3Amount: persisted[PAYMENT_SCHEDULE_FIELDS.stage3Amount],
+          stages,
+        });
+        if (verified.action !== "up_to_date" ||
+            verified.totalGross !== decision.totalGross ||
+            verified.currency !== decision.currency ||
+            verified.stage.statusId !== decision.stage.statusId ||
+            parseCategoryId(persisted.CATEGORY_ID ?? persisted.categoryId) !== categoryId) {
+          throw new Error("PAYMENT_VERIFICATION_MISMATCH");
+        }
+      } catch {
+        throw new Error("PAYMENT_WRITE_UNVERIFIED");
+      }
 
       return {
         dealId,

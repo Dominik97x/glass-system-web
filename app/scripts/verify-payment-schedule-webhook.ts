@@ -24,11 +24,11 @@ async function invoke(name: string, req: Request, overrides: Record<string, stri
   check(response.status === status && JSON.stringify(calls) === JSON.stringify(writes) && (!code || body.code === code) && !JSON.stringify(logs).includes("test-token"), name);
 }
 const deal = { CATEGORY_ID: "0", STAGE_ID: "MG_MEASDONE", OPPORTUNITY: "32926.72", CURRENCY_ID: "PLN", IS_MANUAL_OPPORTUNITY: "N", [f.contractDate]: "", [f.paidAmount]: "0|PLN", [f.projectPaid]: "0", [f.advancePercent]: "30", [f.advanceAmount]: "10202.02|PLN", [f.stage2Amount]: "17003.36|PLN", [f.stage3Amount]: "6801.34|PLN", [f.remainingAmount]: "23804.70|PLN" };
-function fake(options: { change?: Record<string, unknown>; fail?: boolean; outside?: boolean } = {}) {
+function fake(options: { change?: Record<string, unknown>; afterWrite?: Record<string, unknown>; failReadback?: boolean; fail?: boolean; outside?: boolean } = {}) {
   let current: Record<string, unknown> = { ...deal, ...(options.outside ? { CATEGORY_ID: "2" } : {}) };
   let reads = 0, writes = 0;
   const client = { call: async (method: string, payload: { fields?: Record<string, unknown> }) => {
-    if (method === "crm.deal.get") { reads++; if (reads === 2 && options.change) current = { ...current, ...options.change }; return { result: { ...current } }; }
+    if (method === "crm.deal.get") { reads++; if (reads === 3 && options.failReadback) throw new Error("read failed"); if (reads === 3 && options.afterWrite) current = { ...current, ...options.afterWrite }; if (reads === 2 && options.change) current = { ...current, ...options.change }; return { result: { ...current } }; }
     if (method === "crm.category.list") return { result: { categories: [{ id: 0, name: config.salesPipelineName }] } };
     if (method === "crm.status.list") return { result: [{ STATUS_ID: "MG_NEW", NAME: "Nowe zapytanie", SORT: 100, SEMANTICS: "" }, { STATUS_ID: "MG_MEASDONE", NAME: "Pomiar wykonany", SORT: 900, SEMANTICS: "" }] };
     if (method === "crm.deal.update") { writes++; if (options.fail) return { result: false }; current = { ...current, ...payload.fields }; return { result: true }; }
@@ -77,6 +77,22 @@ async function main() {
   const failure = fake({ fail: true }); let failed = false;
   try { await failure.service.syncDeal(123, { apply: true }); } catch { failed = true; }
   check(failed && failure.writes() === 1, "unconfirmed write not retried");
+  for (const [name, options] of Object.entries({
+    "wrong advance percent": { afterWrite: { [f.advancePercent]: "31" } },
+    "wrong advance": { afterWrite: { [f.advanceAmount]: "1|PLN" } },
+    "wrong stage2": { afterWrite: { [f.stage2Amount]: "1|PLN" } },
+    "wrong stage3": { afterWrite: { [f.stage3Amount]: "1|PLN" } },
+    "wrong remaining": { afterWrite: { [f.remainingAmount]: "1|PLN" } },
+    "changed total": { afterWrite: { OPPORTUNITY: "33000" } },
+    "new payment": { afterWrite: { [f.paidAmount]: "1|PLN" } },
+    "changed pipeline": { afterWrite: { CATEGORY_ID: "2" } },
+    "readback failure": { failReadback: true },
+  })) {
+    const b = fake(options); let unverified = false;
+    try { await b.service.syncDeal(123, { apply: true }); }
+    catch (error) { unverified = error instanceof Error && error.message === "PAYMENT_WRITE_UNVERIFIED"; }
+    check(unverified && b.writes() === 1, `postwrite: ${name}`);
+  }
   console.log(`PAYMENT WEBHOOK PASS: ${count}`);
 }
 main().catch((error: unknown) => { console.error(error); process.exitCode = 1; });
