@@ -42,6 +42,15 @@ async function main() {
   await invoke("observe no writes", request(), {}, 200, [false], "needs_update");
   await invoke("pilot allowed deal", request(), { BITRIX24_PAYMENT_SCHEDULE_WEBHOOK_MODE: "pilot" }, 200, [true], "needs_update");
   await invoke("other deal no CRM calls", request(124), {}, 200, [], "OUTSIDE_PILOT");
+  const all = { BITRIX24_PAYMENT_SCHEDULE_WEBHOOK_MODE: "observe_all" };
+  await invoke("observe_all first deal dry run", request(123), all, 200, [false], "needs_update");
+  await invoke("observe_all other deal dry run", request(124), all, 200, [false], "needs_update");
+  await invoke("observe_all without pilot ID", request(177), { ...all, BITRIX24_PAYMENT_SCHEDULE_PILOT_DEAL_ID: undefined }, 200, [false], "needs_update");
+  await invoke("observe_all ignores invalid pilot ID", request(177), { ...all, BITRIX24_PAYMENT_SCHEDULE_PILOT_DEAL_ID: "bad" }, 200, [false], "needs_update");
+  await invoke("observe_all wrong token denied", request(177, "wrong"), all, 401, [], "UNAUTHORIZED");
+  await invoke("observe_all wrong domain denied", request(177, "test-token", "other.example"), all, 401, [], "UNAUTHORIZED");
+  await invoke("observe_all unsupported event denied", request(177, "test-token", "example.bitrix24.pl", "ONCRMDEALADD"), all, 400, [], "UNSUPPORTED_EVENT");
+  await invoke("active remains disabled", request(177), { BITRIX24_PAYMENT_SCHEDULE_WEBHOOK_MODE: "active" }, 503, [], "DISABLED");
   await invoke("invalid pilot ID", request(), { BITRIX24_PAYMENT_SCHEDULE_PILOT_DEAL_ID: "123,124" }, 503, [], "PILOT_NOT_CONFIGURED");
   await invoke("missing pilot ID", request(), { BITRIX24_PAYMENT_SCHEDULE_PILOT_DEAL_ID: undefined }, 503, [], "PILOT_NOT_CONFIGURED");
   await invoke("wrong token", request(123, "wrong"), {}, 401, [], "UNAUTHORIZED");

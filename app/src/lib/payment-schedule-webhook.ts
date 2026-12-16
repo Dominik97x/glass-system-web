@@ -24,7 +24,7 @@ export async function handlePaymentScheduleWebhook<C extends Config>(
   catch { return Response.json({ success: false, code: "INVALID_REQUEST" }, { status: 400 }); }
 
   try {
-    if (!parsed.local && mode !== "observe" && mode !== "pilot") {
+    if (!parsed.local && mode !== "observe" && mode !== "pilot" && mode !== "observe_all") {
       return Response.json({ success: false, code: "DISABLED" }, { status: 503 });
     }
     const config = deps.getConfig();
@@ -41,12 +41,14 @@ export async function handlePaymentScheduleWebhook<C extends Config>(
     if (!token || !equalSecret(token, parsed.token) || parsed.domain !== domain) {
       return Response.json({ success: false, code: "UNAUTHORIZED" }, { status: 401 });
     }
-    const allowed = env.BITRIX24_PAYMENT_SCHEDULE_PILOT_DEAL_ID?.trim() ?? "";
-    if (!/^[1-9]\d*$/.test(allowed) || !Number.isSafeInteger(Number(allowed))) {
-      return Response.json({ success: false, code: "PILOT_NOT_CONFIGURED" }, { status: 503 });
-    }
-    if (parsed.dealId !== Number(allowed)) {
-      return Response.json({ success: true, code: "OUTSIDE_PILOT", applied: false });
+    if (mode !== "observe_all") {
+      const allowed = env.BITRIX24_PAYMENT_SCHEDULE_PILOT_DEAL_ID?.trim() ?? "";
+      if (!/^[1-9]\d*$/.test(allowed) || !Number.isSafeInteger(Number(allowed))) {
+        return Response.json({ success: false, code: "PILOT_NOT_CONFIGURED" }, { status: 503 });
+      }
+      if (parsed.dealId !== Number(allowed)) {
+        return Response.json({ success: true, code: "OUTSIDE_PILOT", applied: false });
+      }
     }
     const result = await deps.sync(config, parsed.dealId, mode === "pilot");
     const code = result.skippedOutsideSalesPipeline ? "OUTSIDE_SALES" :
