@@ -1,4 +1,5 @@
 import path from "node:path";
+import { applyPaymentScheduleSafely } from "./bitrix24/payment-schedule-apply";
 import { ProvisionerBitrixClient } from "./bitrix24/client";
 import { loadProvisionerEnv } from "./bitrix24/env";
 import { writeJson } from "./bitrix24/io";
@@ -39,6 +40,19 @@ async function main(): Promise<void> {
   }
 
   const env = loadProvisionerEnv();
+  if (apply) {
+    if (confirm !== APPLY_CONFIRM_VALUE) {
+      throw new Error(`Tryb --apply wymaga --confirm=${APPLY_CONFIRM_VALUE}`);
+    }
+    const report = path.join(env.reportDir, REPORT_FILE);
+    writeJson(report, { dealId, mode: "apply", status: "pending" });
+    const result = await applyPaymentScheduleSafely(dealId);
+    writeJson(report, { generatedAt: new Date().toISOString(), mode: "apply", ...result });
+    console.log(JSON.stringify(result, null, 2));
+    if (result.skippedChangedBeforeWrite) process.exitCode = 2;
+    return;
+  }
+
   const client = new ProvisionerBitrixClient(
     env.webhookUrl,
     env.requestTimeoutMs,
@@ -138,36 +152,8 @@ async function main(): Promise<void> {
 
   printDecision(decision, simulation);
 
-  if (!apply) {
-    console.log();
-    console.log("TRYB DRY-RUN — nic nie zapisano w Bitrix24.");
-    console.log(`Raport: ${path.join(env.reportDir, REPORT_FILE)}`);
-    return;
-  }
-
-  if (confirm !== APPLY_CONFIRM_VALUE) {
-    throw new Error(
-      `Tryb --apply wymaga potwierdzenia --confirm=${APPLY_CONFIRM_VALUE}`
-    );
-  }
-
-  if (decision.action !== "needs_update") {
-    console.log();
-    console.log(`Brak zapisu. Decyzja: ${decision.action}.`);
-    return;
-  }
-
-  const updated = await client.call<boolean>("crm.deal.update", {
-    id: dealId,
-    fields: decision.fieldsToUpdate,
-  });
-  if (updated !== true) throw new Error("Bitrix24 did not confirm deal update.");
-
-  console.log();
-  console.log(`Harmonogram 30/50/20 zaktualizowano w Dealu #${dealId}.`);
-  console.log(
-    "Zaktualizowano planowane 70%. Faktyczne wplaty i saldo bez zmian."
-  );
+  console.log("TRYB DRY-RUN — nic nie zapisano w Bitrix24.");
+  console.log(`Raport: ${path.join(env.reportDir, REPORT_FILE)}`);
 }
 
 function printDecision(

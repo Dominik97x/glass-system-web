@@ -1,4 +1,5 @@
 import path from "node:path";
+import { applyPaymentScheduleSafely } from "./bitrix24/payment-schedule-apply";
 import {
   PAYMENT_SCHEDULE_USER_FIELDS,
   getEntityId,
@@ -14,11 +15,6 @@ import type {
   PlanAction,
   UserFieldBlueprint,
 } from "./bitrix24/types";
-import {
-  calculatePaymentSchedule305020,
-  formatBitrixMoney,
-  PAYMENT_SCHEDULE_305020,
-} from "../src/lib/payment-schedule";
 
 const APPLY_CONFIRM_VALUE = "MOONGLASS-PAYMENT-SCHEDULE";
 const DEAL_CONFIRM_VALUE = "MOONGLASS-PAYMENT-SCHEDULE-DEAL";
@@ -28,13 +24,6 @@ const PLAN_MD_FILE = "payment-schedule-plan.md";
 const VERIFY_FILE = "payment-schedule-verify.json";
 const VERIFY_MD_FILE = "payment-schedule-verify.md";
 const SET_FILE = "payment-schedule-set.json";
-
-const EXISTING_PAYMENT_FIELDS = {
-  advancePercent: "UF_CRM_DEAL_MG_ADVANCE_PERCENT",
-  advanceAmount: "UF_CRM_DEAL_MG_ADVANCE_AMOUNT",
-  advanceDueDate: "UF_CRM_DEAL_MG_ADVANCE_DUE_DATE",
-  remainingAmount: "UF_CRM_DEAL_MG_REMAINING_AMOUNT",
-} as const;
 
 interface FieldStatus {
   key: string;
@@ -177,8 +166,8 @@ async function main(): Promise<void> {
 
     const dealId = readPositiveIntegerArgument("--deal-id");
     const dueDate = readArgument("--due-date");
-    if (dueDate && !/^\d{4}-\d{2}-\d{2}$/.test(dueDate)) {
-      throw new Error("--due-date musi mieć format RRRR-MM-DD, np. 2026-08-12.");
+    if (dueDate !== undefined || process.argv.includes("--due-date")) {
+      throw new Error("--due-date jest wyłączone w tym skrypcie. Ustaw termin osobno w CRM.");
     }
 
     const verify = await buildVerify(provisioner);
@@ -187,55 +176,12 @@ async function main(): Promise<void> {
       throw new Error("Najpierw zastosuj i zweryfikuj pola D6.5.2.");
     }
 
-    const deal = await client.call<Record<string, unknown>>("crm.deal.get", {
-      id: dealId,
-    });
-    const totalGross = parseMoney(deal.OPPORTUNITY ?? deal.opportunity);
-    const currency = String(deal.CURRENCY_ID ?? deal.currencyId ?? "PLN");
-    const schedule = calculatePaymentSchedule305020(totalGross);
-
-    const fields: Record<string, unknown> = {
-      [EXISTING_PAYMENT_FIELDS.advancePercent]:
-        PAYMENT_SCHEDULE_305020.stage1Percent,
-      [EXISTING_PAYMENT_FIELDS.advanceAmount]: formatBitrixMoney(
-        schedule.stage1Amount,
-        currency
-      ),
-      [EXISTING_PAYMENT_FIELDS.remainingAmount]: formatBitrixMoney(
-        schedule.remainingAfterStage1,
-        currency
-      ),
-      UF_CRM_DEAL_MG_PAYMENT_STAGE2_AMOUNT: formatBitrixMoney(
-        schedule.stage2Amount,
-        currency
-      ),
-      UF_CRM_DEAL_MG_PAYMENT_STAGE3_AMOUNT: formatBitrixMoney(
-        schedule.stage3Amount,
-        currency
-      ),
-    };
-    if (dueDate) {
-      fields[EXISTING_PAYMENT_FIELDS.advanceDueDate] = dueDate;
-    }
-
-    await client.call("crm.deal.update", { id: dealId, fields });
-
-    const result = {
-      generatedAt: new Date().toISOString(),
-      portalHost: client.portalHost,
-      dealId,
-      currency,
-      dueDate: dueDate ?? null,
-      percentages: PAYMENT_SCHEDULE_305020,
-      amounts: schedule,
-    };
-    writeJson(path.join(env.reportDir, SET_FILE), result);
-
-    console.log(`Harmonogram 30/50/20 zapisano w Dealu #${dealId}.`);
-    console.log(
-      `I rata: ${schedule.stage1Amount.toFixed(2)} ${currency}, II rata: ${schedule.stage2Amount.toFixed(2)} ${currency}, III rata: ${schedule.stage3Amount.toFixed(2)} ${currency}`
-    );
-    console.log(`Raport: ${path.join(env.reportDir, SET_FILE)}`);
+    const report = path.join(env.reportDir, SET_FILE);
+    writeJson(report, { dealId, status: "pending" });
+    const result = await applyPaymentScheduleSafely(dealId);
+    writeJson(report, { generatedAt: new Date().toISOString(), ...result });
+    console.log(JSON.stringify(result, null, 2));
+    if (result.skippedChangedBeforeWrite) process.exitCode = 2;
     return;
   }
 
@@ -424,14 +370,6 @@ function printAudit(audit: PaymentScheduleAudit): void {
   console.log(
     `Pola: ${audit.readyCount}/${audit.expectedCount}, brakujące: ${audit.missingCount}, konflikty: ${audit.incompatibleCount}`
   );
-}
-
-function parseMoney(value: unknown): number {
-  const parsed = Number(String(value ?? "").replace(/\s/g, "").replace(",", "."));
-  if (!Number.isFinite(parsed) || parsed <= 0) {
-    throw new Error(`Deal nie ma prawidłowej dodatniej wartości OPPORTUNITY: ${String(value)}`);
-  }
-  return parsed;
 }
 
 function escapeMarkdown(value: string): string {
