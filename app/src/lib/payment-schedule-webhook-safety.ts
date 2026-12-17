@@ -6,7 +6,8 @@ export type WebhookSafetyStatus =
   | "ready" | "stage_review_required" | "document_review_required"
   | "existing_schedule_review_required" | "deal_data_review_required"
   | "product_data_review_required" | "product_total_mismatch"
-  | "product_read_failed" | "products_changed_before_write";
+  | "product_read_failed" | "products_changed_before_write"
+  | "managed_schedule_changed" | "management_unavailable";
 
 export const WEBHOOK_DOCUMENT_FIELDS = [
   "UF_CRM_DEAL_MG_OFFER_NUMBER",
@@ -20,7 +21,7 @@ const AMOUNT_FIELDS = [F.advanceAmount, F.stage2Amount, F.stage3Amount, F.remain
 const blank = (value: unknown) => value === null || value === "";
 
 export function checkWebhookDeal(
-  deal: Row, decision: PaymentScheduleSyncDecision,
+  deal: Row, decision: PaymentScheduleSyncDecision, allowRegisteredSchedule = false,
 ): WebhookSafetyStatus {
   // Restrict phase 4a to the stages already verified by the controlled batch.
   if (!EARLY_STAGES.has(decision.stage.name)) return "stage_review_required";
@@ -34,7 +35,7 @@ export function checkWebhookDeal(
   }
   // Existing mismatched schedules need a separate managed-schedule policy.
   // Never treat malformed amounts parsed as null as proof that a field is empty.
-  if (decision.action === "needs_update" &&
+  if (!allowRegisteredSchedule && decision.action === "needs_update" &&
       (AMOUNT_FIELDS.some(field => !Object.hasOwn(deal, field) || !blank(deal[field])) ||
        !Object.hasOwn(deal, F.advancePercent) ||
        !(blank(deal[F.advancePercent]) || deal[F.advancePercent] === 30 || deal[F.advancePercent] === "30"))) {

@@ -60,6 +60,19 @@ async function main() {
     assertLockHealthy();
     return lostBeforeWrite.operation();
   })) && lostBeforeWrite.operations() === 0, "lock health guard blocks next external write");
+  const registry = fake();
+  await run(registry.getPool, 209, true, async (guard, client) => {
+    if (!client || !Object.is(client, registry.client)) throw new Error("WRONG_TRANSACTION_CLIENT");
+    guard();
+    await client.query("REGISTRY_WRITE");
+  });
+  check(registry.calls.join() === "CONNECT,BEGIN,TIMEOUT,LOCK,REGISTRY_WRITE,COMMIT,RELEASE",
+    "registry shares locked transaction client");
+  const registryDry = fake();
+  await run(registryDry.getPool, 209, false, async (_guard, client) => {
+    if (client !== undefined) throw new Error("UNEXPECTED_TRANSACTION_CLIENT");
+  });
+  check(registryDry.calls.length === 0, "dry run exposes no write transaction");
   console.log(`PAYMENT DEAL LOCK PASS: ${count}`);
 }
 main().catch((error: unknown) => { console.error(error); process.exitCode = 1; });

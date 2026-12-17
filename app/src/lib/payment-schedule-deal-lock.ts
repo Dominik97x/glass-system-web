@@ -1,4 +1,4 @@
-import type { Pool } from "pg";
+import type { Pool, PoolClient } from "pg";
 
 // A dedicated two-int advisory-lock namespace: MGPS (MoonGlass payment schedule).
 const PAYMENT_LOCK_NAMESPACE = 0x4d475053;
@@ -13,7 +13,7 @@ export async function runPaymentScheduleWithDealLock<T>(
   getPool: () => Pool,
   dealId: number,
   apply: boolean,
-  operation: (assertLockHealthy: () => void) => Promise<T>,
+  operation: (assertLockHealthy: () => void, client?: PoolClient) => Promise<T>,
 ): Promise<T> {
   if (!apply) return operation(() => undefined);
   if (!Number.isSafeInteger(dealId) || dealId < 1 || dealId > MAX_DEAL_ID) {
@@ -39,7 +39,7 @@ export async function runPaymentScheduleWithDealLock<T>(
     };
     assertLockHealthy();
 
-    const result = await operation(assertLockHealthy);
+    const result = await operation(assertLockHealthy, client);
     if (connectionFailed) throw new Error("PAYMENT_LOCK_CONNECTION_LOST");
     await client.query("COMMIT");
     transactionOpen = false;

@@ -4,6 +4,7 @@ type Env = Record<string, string | undefined>;
 type Config = { enabled: boolean; webhookUrl: string };
 type SyncResult = {
   webhookSafety?: string;
+  managedSchedule?: boolean;
   applied: boolean;
   skippedOutsideSalesPipeline: boolean;
   skippedChangedBeforeWrite?: boolean;
@@ -56,7 +57,8 @@ export async function handlePaymentScheduleWebhook<C extends Config>(
       result.skippedChangedBeforeWrite ? "CHANGED_BEFORE_WRITE" :
       result.webhookSafety && result.webhookSafety !== "ready" ? result.webhookSafety :
       result.decision?.action ?? "NO_DECISION";
-    deps.log({ mode, event: parsed.event, dealId: parsed.dealId, code, applied: result.applied, ...(result.webhookSafety ? { safety: result.webhookSafety } : {}) });
+    deps.log({ mode, event: parsed.event, dealId: parsed.dealId, code, applied: result.applied, ...(result.webhookSafety ? { safety: result.webhookSafety } : {}),
+      ...(result.managedSchedule !== undefined ? { managedSchedule: result.managedSchedule } : {}) });
     return Response.json({ success: true, code, applied: result.applied });
   } catch {
     // Never return or log raw errors, credentials, payloads, or financial data.

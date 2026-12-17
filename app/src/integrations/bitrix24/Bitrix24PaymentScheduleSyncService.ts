@@ -11,6 +11,10 @@ import {
   checkWebhookDeal, checkWebhookProducts, WEBHOOK_DOCUMENT_FIELDS, type WebhookSafetyStatus,
 } from "../../lib/payment-schedule-webhook-safety";
 
+import {
+  currentScheduleFingerprint, expectedScheduleFingerprint, type PaymentScheduleManagement,
+} from "../../lib/payment-schedule-management";
+
 interface BitrixEnvelope<TResult> {
   result?: TResult;
 }
@@ -36,11 +40,13 @@ export interface Bitrix24PaymentScheduleSyncResult {
   categoryId: number;
   decision?: PaymentScheduleSyncDecision;
   webhookSafety?: WebhookSafetyStatus;
+  managedSchedule?: boolean;
 }
 
 interface PaymentSyncOptions {
   apply: boolean;
   webhookSafety?: boolean;
+  management?: PaymentScheduleManagement;
   expectedDeal?: { totalGross: number; currency: string; categoryId: number; stageId: string };
   assertWriteAllowed?: () => void;
 }
@@ -70,6 +76,7 @@ export class Bitrix24PaymentScheduleSyncService {
   private async syncOnce(
     dealId: number, options: PaymentSyncOptions
   ): Promise<Bitrix24PaymentScheduleSyncResult> {
+    if (options.management && !options.webhookSafety) throw new Error("PAYMENT_MANAGEMENT_REQUIRES_WEBHOOK_SAFETY");
     const deal = await this.getDeal(dealId);
     const categoryId = parseCategoryId(deal.CATEGORY_ID ?? deal.categoryId);
     const salesCategoryId = await this.resolveSalesCategoryId();
@@ -118,8 +125,23 @@ export class Bitrix24PaymentScheduleSyncService {
 
     let webhookSafety: WebhookSafetyStatus | undefined;
     let productFingerprint: string | undefined;
+    let registeredSchedule: string | null = null;
+    let managedSchedule: boolean | undefined;
     if (options.webhookSafety && ["needs_update", "up_to_date"].includes(decision.action)) {
-      webhookSafety = checkWebhookDeal(deal, decision);
+      webhookSafety = checkWebhookDeal(deal, decision, Boolean(options.management));
+      if (webhookSafety === "ready" && options.management) {
+        try {
+          registeredSchedule = await options.management.read(dealId);
+          managedSchedule = registeredSchedule !== null;
+          if (registeredSchedule === null) {
+            // Unregistered schedules are never adopted merely because they match 30/50/20.
+            webhookSafety = checkWebhookDeal(deal, decision);
+          } else if (currentScheduleFingerprint(deal, dealId) !== registeredSchedule) {
+            managedSchedule = false;
+            webhookSafety = "managed_schedule_changed";
+          }
+        } catch { webhookSafety = "management_unavailable"; }
+      }
       if (webhookSafety === "ready") {
         try {
           const products = checkWebhookProducts(await this.getProductRows(dealId), deal, decision);
@@ -131,6 +153,7 @@ export class Bitrix24PaymentScheduleSyncService {
         return {
           dealId, applied: false, skippedOutsideSalesPipeline: false,
           salesPipelineName: this.config.salesPipelineName, categoryId, decision, webhookSafety,
+          ...(managedSchedule !== undefined ? { managedSchedule } : {}),
         };
       }
     }
@@ -151,6 +174,10 @@ export class Bitrix24PaymentScheduleSyncService {
           };
         }
       }
+      if (options.management) {
+        options.management.assertWritable();
+        if (await options.management.read(dealId) !== registeredSchedule) throw new Error("PAYMENT_MANAGEMENT_RECORD_CHANGED");
+      }
       // Re-read immediately before writing. Bitrix has no atomic compare-and-set
       // here: this reduces, but does not eliminate, the race with external edits.
       const fresh = await this.getDeal(dealId);
@@ -161,6 +188,9 @@ export class Bitrix24PaymentScheduleSyncService {
           salesPipelineName: this.config.salesPipelineName, categoryId,
         };
       }
+      // Validate the fingerprint of the intended payload before any external write.
+      const intendedFingerprint = options.management ? expectedScheduleFingerprint(decision) : null;
+      if (options.management && !intendedFingerprint) throw new Error("PAYMENT_MANAGEMENT_INVALID_EXPECTED");
       options.assertWriteAllowed?.();
       await this.updateDeal(dealId, decision.fieldsToUpdate);
       // A successful API response is not proof that all fields were persisted.
@@ -197,6 +227,16 @@ export class Bitrix24PaymentScheduleSyncService {
             throw new Error("PAYMENT_VERIFICATION_MISMATCH");
           }
         }
+        if (options.management) {
+          if (!intendedFingerprint || currentScheduleFingerprint(persisted, dealId) !== intendedFingerprint) {
+            throw new Error("PAYMENT_MANAGEMENT_READBACK_MISMATCH");
+          }
+          options.assertWriteAllowed?.();
+          // The registry uses the same transaction as the advisory lock. If the
+          // commit is lost, the previous fingerprint cannot authorize new values.
+          await options.management.replace(dealId, registeredSchedule, intendedFingerprint);
+          managedSchedule = true;
+        }
       } catch {
         throw new Error("PAYMENT_WRITE_UNVERIFIED");
       }
@@ -209,6 +249,7 @@ export class Bitrix24PaymentScheduleSyncService {
         categoryId,
         decision,
         ...(webhookSafety ? { webhookSafety } : {}),
+        ...(managedSchedule !== undefined ? { managedSchedule } : {}),
       };
     }
 
@@ -220,6 +261,7 @@ export class Bitrix24PaymentScheduleSyncService {
       categoryId,
       decision,
       ...(webhookSafety ? { webhookSafety } : {}),
+      ...(managedSchedule !== undefined ? { managedSchedule } : {}),
     };
   }
 

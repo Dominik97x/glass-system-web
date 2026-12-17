@@ -4,6 +4,7 @@ import type { Bitrix24Client } from "../src/integrations/bitrix24/Bitrix24Client
 import type { Bitrix24Config } from "../src/integrations/bitrix24/Bitrix24Config";
 import { PAYMENT_SCHEDULE_FIELDS as F } from "../src/lib/payment-schedule-sync-policy";
 import { WEBHOOK_DOCUMENT_FIELDS as DOC } from "../src/lib/payment-schedule-webhook-safety";
+import { currentScheduleFingerprint, createPaymentScheduleManagement, paymentScheduleManagementEnabled, type PaymentScheduleManagement } from "../src/lib/payment-schedule-management";
 import { handlePaymentScheduleWebhook } from "../src/lib/payment-schedule-webhook";
 
 type Row = Record<string, unknown>;
@@ -162,6 +163,142 @@ async function main() {
   assert.equal(logs[0]?.safety, "document_review_required");
   assert.equal(JSON.stringify(logs).includes("PRIVATE_DOCUMENT_NUMBER"), false);
   assert.equal(x.count().writes, 0); pass("read-only webhook logs sanitized hold reason");
+  const previous = { [F.advancePercent]: "30", [F.advanceAmount]: "27.00|PLN", [F.stage2Amount]: "45.00|PLN",
+    [F.stage3Amount]: "18.00|PLN", [F.remainingAmount]: "63.00|PLN" };
+  const expected = { [F.advancePercent]: 30, [F.advanceAmount]: "30.00|PLN", [F.stage2Amount]: "50.01|PLN",
+    [F.stage3Amount]: "20.00|PLN", [F.remainingAmount]: "70.01|PLN" };
+  const oldHash = currentScheduleFingerprint({ ...base, ...previous }, 123)!;
+  const newHash = currentScheduleFingerprint({ ...base, ...expected }, 123)!;
+  assert.match(oldHash, /^[a-f0-9]{64}$/); assert.notEqual(oldHash, newHash);
+  assert.equal(currentScheduleFingerprint({ ...base, ...previous, [F.advanceAmount]: "27,0|PLN" }, 123), oldHash);
+  assert.equal(currentScheduleFingerprint({ ...base, ...previous, [F.stage3Amount]: "18.001|PLN" }, 123), null);
+  assert.equal(currentScheduleFingerprint({ ...base, ...previous, [F.stage3Amount]: "18|EUR" }, 123), null);
+  assert.equal(currentScheduleFingerprint({ ...base, ...previous, ID: "124" }, 124) === oldHash, false);
+  assert.equal(currentScheduleFingerprint({ ...base, ...previous, [F.advancePercent]: 31 }, 123), null);
+  pass("managed fingerprint exact cents, currency, percent and identity");
+  function memory(initial: string | null, settings: { failRead?: boolean; failWrite?: boolean; readOnly?: boolean; changeOnRead?: boolean } = {}) {
+    let value = initial, reads = 0, replacements = 0;
+    const management: PaymentScheduleManagement = {
+      async read(id) {
+        assert.equal(id, 123); reads++;
+        if (settings.failRead) throw Error("unavailable");
+        return settings.changeOnRead && reads === 2 ? newHash : value;
+      },
+      assertWritable() { if (settings.readOnly) throw Error("read only"); },
+      async replace(id, prior, next) {
+        assert.equal(id, 123); assert.equal(prior, value); replacements++;
+        if (settings.failWrite) throw Error("db failure");
+        value = next;
+      },
+    };
+    return { management, value: () => value, counts: () => ({ reads, replacements }) };
+  }
+  const registered = memory(oldHash);
+  const recalc = fake({ deal: previous });
+  const result = await recalc.service.syncDeal(123, { apply: false, webhookSafety: true, management: registered.management });
+  assert.equal(result.webhookSafety, "ready"); assert.equal(result.managedSchedule, true);
+  assert.equal(result.decision?.action, "needs_update"); assert.equal(recalc.count().writes, 0);
+  assert.equal(registered.counts().replacements, 0);
+  pass("registered schedule preview is read only");
+  const recalcResult = await recalc.service.syncDeal(123, { apply: true, webhookSafety: true,
+    management: registered.management, assertWriteAllowed: recalc.guard });
+  assert.equal(recalcResult.applied, true); assert.equal(registered.value(), newHash); assert.equal(registered.counts().replacements, 1);
+  assert.equal(recalc.count().writes, 1);
+  const replay = await recalc.service.syncDeal(123, { apply: true, webhookSafety: true,
+    management: registered.management, assertWriteAllowed: recalc.guard });
+  assert.equal(replay.applied, false); assert.equal(replay.managedSchedule, true);
+  assert.equal(recalc.count().writes, 1); assert.equal(registered.counts().replacements, 1);
+  pass("recalculate approved schedule, persist fingerprint and replay safely");
+  const first = fake(), newRecord = memory(null);
+  assert.equal((await first.service.syncDeal(123, { apply: true, webhookSafety: true, management: newRecord.management,
+    assertWriteAllowed: first.guard })).applied, true);
+  assert.equal(newRecord.value(), newHash); assert.equal(newRecord.counts().replacements, 1);
+  pass("verified initial write registers blank schedule");
+  const noApproval = fake({ deal: previous }), noRegister = memory(null);
+  const hold = await noApproval.service.syncDeal(123, { apply: true, webhookSafety: true, management: noRegister.management,
+    assertWriteAllowed: noApproval.guard });
+  assert.equal(hold.webhookSafety, "existing_schedule_review_required"); assert.equal(noApproval.count().writes, 0);
+  assert.equal(noRegister.counts().replacements, 0);
+  pass("unregistered 30/50/20 ratios cannot authorize overwrite");
+  const currentUnregistered = fake({ deal: expected }), unregistered = memory(null);
+  const noAdopt = await currentUnregistered.service.syncDeal(123, { apply: true, webhookSafety: true, management: unregistered.management,
+    assertWriteAllowed: currentUnregistered.guard });
+  assert.equal(noAdopt.decision?.action, "up_to_date"); assert.equal(noAdopt.managedSchedule, false);
+  assert.equal(unregistered.counts().replacements, 0); assert.equal(currentUnregistered.count().writes, 0);
+  pass("up-to-date existing manual schedule is not automatically adopted");
+  for (const [name, edits] of Object.entries({
+    "manual amount change": { ...previous, [F.stage2Amount]: "44|PLN" },
+    "manual percent change": { ...previous, [F.advancePercent]: 35 },
+    "manual field cleared": { ...previous, [F.advanceAmount]: "" },
+    "manual all amounts cleared": {},
+    "manually corrected to current total": expected,
+  })) {
+    const x = fake({ deal: edits }), m = memory(oldHash);
+    const r = await x.service.syncDeal(123, { apply: true, webhookSafety: true, management: m.management, assertWriteAllowed: x.guard });
+    assert.equal(r.webhookSafety, "managed_schedule_changed"); assert.equal(x.count().writes, 0);
+    assert.equal(m.counts().replacements, 0); pass(name + " holds");
+  }
+  for (const [name, setup, status] of [
+    ["paid registration", { deal: { ...previous, [F.paidAmount]: "1|PLN" } }, undefined],
+    ["signed registration", { deal: { ...previous, [F.contractDate]: "2026-12-17" } }, undefined],
+    ["registered document", { deal: { ...previous, [DOC[0]]: "document" } }, "document_review_required"],
+    ["registered product mismatch", { deal: previous, products: [{ ...row, price: "30" }] }, "product_total_mismatch"],
+  ] as [string, Setup, string | undefined][]) {
+    // Paid/signed/document guards must stop before any registry update.
+    const x = fake({ ...setup }), m = memory(oldHash);
+    const r = await x.service.syncDeal(123, { apply: true, webhookSafety: true, management: m.management, assertWriteAllowed: x.guard });
+    assert.equal(r.webhookSafety, status); assert.equal(x.count().writes, 0);
+    assert.equal(m.counts().replacements, 0); pass(name + " blocked");
+  }
+  const down = fake({ deal: previous }), unavailable = memory(oldHash, { failRead: true });
+  assert.equal((await down.service.syncDeal(123, { apply: true, webhookSafety: true, management: unavailable.management,
+    assertWriteAllowed: down.guard })).webhookSafety, "management_unavailable");
+  assert.equal(down.count().writes, 0); pass("registry read failure blocks CRM");
+  for (const [name, settings] of Object.entries({ "changed registry": { changeOnRead: true }, "read-only adapter": { readOnly: true } })) {
+    const x = fake({ deal: previous }), m = memory(oldHash, settings);
+    await assert.rejects(() => x.service.syncDeal(123, { apply: true, webhookSafety: true, management: m.management, assertWriteAllowed: x.guard }));
+    assert.equal(x.count().writes, 0); assert.equal(m.counts().replacements, 0); pass(name + " blocks CRM");
+  }
+  const failedStore = fake({ deal: previous }), failedRegistry = memory(oldHash, { failWrite: true });
+  await assert.rejects(() => failedStore.service.syncDeal(123, { apply: true, webhookSafety: true,
+    management: failedRegistry.management, assertWriteAllowed: failedStore.guard }), /PAYMENT_WRITE_UNVERIFIED/);
+  assert.equal(failedStore.count().writes, 1); assert.equal(failedRegistry.value(), oldHash);
+  const afterFailure = await failedStore.service.syncDeal(123, { apply: true, webhookSafety: true,
+    management: failedRegistry.management, assertWriteAllowed: failedStore.guard });
+  assert.equal(afterFailure.webhookSafety, "managed_schedule_changed"); assert.equal(failedStore.count().writes, 1);
+  pass("failed registry write never retries CRM and replay holds");
+  const invalidReadback = fake({ deal: previous, afterWrite: { [F.advanceAmount]: "30.0001|PLN" } }), m = memory(oldHash);
+  await assert.rejects(() => invalidReadback.service.syncDeal(123, { apply: true, webhookSafety: true,
+    management: m.management, assertWriteAllowed: invalidReadback.guard }), /PAYMENT_WRITE_UNVERIFIED/);
+  assert.equal(m.counts().replacements, 0); pass("fractional readback not registered");
+  assert.equal(paymentScheduleManagementEnabled(undefined), false);
+  assert.equal(paymentScheduleManagementEnabled("off"), false);
+  assert.equal(paymentScheduleManagementEnabled("enabled"), true);
+  assert.throws(() => paymentScheduleManagementEnabled("invalid"));
+  pass("registry default off and invalid mode fails closed");
+  const sql: { text: string; args: (string | number)[] }[] = [];
+  const query = async (text: string, args: (string | number)[]) => {
+    sql.push({ text, args });
+    return { rows: text.startsWith("SELECT") ? [{ schedule_fingerprint: oldHash }] : [], rowCount: 1 };
+  };
+  const db = createPaymentScheduleManagement("example.bitrix24.pl", query, query);
+  assert.equal(await db.read(123), oldHash);
+  await db.replace(123, oldHash, newHash);
+  await db.replace(123, null, newHash);
+  assert.deepEqual(sql[0].args, ["example.bitrix24.pl", 123]);
+  assert.match(sql[1].text, /schedule_fingerprint = \$4/);
+  assert.deepEqual(sql[1].args, ["example.bitrix24.pl", 123, newHash, oldHash]);
+  assert.match(sql[2].text, /ON CONFLICT .* DO NOTHING/);
+  pass("registry parameterized SQL with portal scope and compare-and-set");
+  const readOnlyDb = createPaymentScheduleManagement("example.bitrix24.pl", query);
+  const queryCount = sql.length;
+  assert.throws(() => readOnlyDb.assertWritable());
+  await assert.rejects(() => readOnlyDb.replace(123, oldHash, newHash));
+  assert.equal(sql.length, queryCount); pass("registry dry run cannot write");
+  const conflict = createPaymentScheduleManagement("example.bitrix24.pl", query,
+    async () => ({ rows: [], rowCount: 0 }));
+  await assert.rejects(() => conflict.replace(123, oldHash, newHash), /PAYMENT_MANAGEMENT_RECORD_CHANGED/);
+  pass("registry compare-and-set conflict fails closed");
   console.log("PAYMENT WEBHOOK SAFETY PASS: " + count);
 }
 main().catch((error: unknown) => { console.error(error); process.exitCode = 1; });
