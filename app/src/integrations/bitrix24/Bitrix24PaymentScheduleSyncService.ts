@@ -7,6 +7,10 @@ import {
   type PaymentScheduleSyncDecision,
 } from "../../lib/payment-schedule-sync-policy";
 
+import {
+  checkWebhookDeal, checkWebhookProducts, WEBHOOK_DOCUMENT_FIELDS, type WebhookSafetyStatus,
+} from "../../lib/payment-schedule-webhook-safety";
+
 interface BitrixEnvelope<TResult> {
   result?: TResult;
 }
@@ -31,10 +35,12 @@ export interface Bitrix24PaymentScheduleSyncResult {
   salesPipelineName: string;
   categoryId: number;
   decision?: PaymentScheduleSyncDecision;
+  webhookSafety?: WebhookSafetyStatus;
 }
 
 interface PaymentSyncOptions {
   apply: boolean;
+  webhookSafety?: boolean;
   expectedDeal?: { totalGross: number; currency: string; categoryId: number; stageId: string };
   assertWriteAllowed?: () => void;
 }
@@ -110,11 +116,45 @@ export class Bitrix24PaymentScheduleSyncService {
       throw new Error("PAYMENT_EXPECTED_DEAL_CHANGED");
     }
 
+    let webhookSafety: WebhookSafetyStatus | undefined;
+    let productFingerprint: string | undefined;
+    if (options.webhookSafety && ["needs_update", "up_to_date"].includes(decision.action)) {
+      webhookSafety = checkWebhookDeal(deal, decision);
+      if (webhookSafety === "ready") {
+        try {
+          const products = checkWebhookProducts(await this.getProductRows(dealId), deal, decision);
+          webhookSafety = products.status;
+          if (products.status === "ready") productFingerprint = products.fingerprint;
+        } catch { webhookSafety = "product_read_failed"; }
+      }
+      if (webhookSafety !== "ready") {
+        return {
+          dealId, applied: false, skippedOutsideSalesPipeline: false,
+          salesPipelineName: this.config.salesPipelineName, categoryId, decision, webhookSafety,
+        };
+      }
+    }
+
     if (options.apply && decision.action === "needs_update") {
+      if (options.webhookSafety) {
+        if (!options.assertWriteAllowed) throw new Error("PAYMENT_WEBHOOK_LOCK_GUARD_MISSING");
+        // Compare the entire product snapshot before the final deal reread.
+        try {
+          const products = checkWebhookProducts(await this.getProductRows(dealId), deal, decision);
+          webhookSafety = products.status === "ready" && products.fingerprint !== productFingerprint
+            ? "products_changed_before_write" : products.status;
+        } catch { webhookSafety = "product_read_failed"; }
+        if (webhookSafety !== "ready") {
+          return {
+            dealId, applied: false, skippedOutsideSalesPipeline: false,
+            salesPipelineName: this.config.salesPipelineName, categoryId, decision, webhookSafety,
+          };
+        }
+      }
       // Re-read immediately before writing. Bitrix has no atomic compare-and-set
       // here: this reduces, but does not eliminate, the race with external edits.
       const fresh = await this.getDeal(dealId);
-      if (snapshot(deal) !== snapshot(fresh)) {
+      if (snapshot(deal, options.webhookSafety) !== snapshot(fresh, options.webhookSafety)) {
         return {
           dealId, applied: false, skippedOutsideSalesPipeline: false,
           skippedChangedBeforeWrite: true,
@@ -150,6 +190,13 @@ export class Bitrix24PaymentScheduleSyncService {
             parseCategoryId(persisted.CATEGORY_ID ?? persisted.categoryId) !== categoryId) {
           throw new Error("PAYMENT_VERIFICATION_MISMATCH");
         }
+        if (options.webhookSafety) {
+          const products = checkWebhookProducts(await this.getProductRows(dealId), persisted, verified);
+          if (checkWebhookDeal(persisted, verified) !== "ready" ||
+              products.status !== "ready" || products.fingerprint !== productFingerprint) {
+            throw new Error("PAYMENT_VERIFICATION_MISMATCH");
+          }
+        }
       } catch {
         throw new Error("PAYMENT_WRITE_UNVERIFIED");
       }
@@ -161,6 +208,7 @@ export class Bitrix24PaymentScheduleSyncService {
         salesPipelineName: this.config.salesPipelineName,
         categoryId,
         decision,
+        ...(webhookSafety ? { webhookSafety } : {}),
       };
     }
 
@@ -171,7 +219,15 @@ export class Bitrix24PaymentScheduleSyncService {
       salesPipelineName: this.config.salesPipelineName,
       categoryId,
       decision,
+      ...(webhookSafety ? { webhookSafety } : {}),
     };
+  }
+
+  private async getProductRows(dealId: number): Promise<unknown> {
+    return this.client.call<unknown>("crm.item.productrow.list", {
+      filter: { "=ownerType": "D", "=ownerId": dealId },
+      order: { id: "asc" }, start: 0,
+    });
   }
 
   private async getDeal(dealId: number): Promise<Record<string, unknown>> {
@@ -262,11 +318,12 @@ function parseNonNegativeMoney(value: unknown, dealId: number): number {
   return parsed;
 }
 
-function snapshot(deal: Record<string, unknown>): string {
+function snapshot(deal: Record<string, unknown>, webhookSafety = false): string {
   return JSON.stringify([
     deal.CATEGORY_ID ?? deal.categoryId, deal.STAGE_ID ?? deal.stageId,
     deal.OPPORTUNITY ?? deal.opportunity, deal.CURRENCY_ID ?? deal.currencyId,
     deal.IS_MANUAL_OPPORTUNITY, deal.DATE_MODIFY,
     ...Object.values(PAYMENT_SCHEDULE_FIELDS).map((field) => deal[field]),
+    ...(webhookSafety ? [deal.ID ?? deal.id, ...WEBHOOK_DOCUMENT_FIELDS.map(field => deal[field])] : []),
   ].map((value) => value === undefined ? { missing: true } : { value }));
 }

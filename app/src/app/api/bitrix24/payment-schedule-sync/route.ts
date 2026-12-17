@@ -13,8 +13,8 @@ export async function POST(request: Request): Promise<Response> {
     sync: (config, dealId, apply) =>
       runPaymentScheduleWithDealLock(
         getCalculatorInquiryDatabasePool, dealId, apply,
-        () => new Bitrix24PaymentScheduleSyncService(new Bitrix24Client(config), config)
-          .syncDeal(dealId, { apply }),
+        (assertWriteAllowed) => new Bitrix24PaymentScheduleSyncService(new Bitrix24Client(config), config)
+          .syncDeal(dealId, { apply, webhookSafety: true, assertWriteAllowed }),
       ),
     log: (entry) => console.info("[payment-schedule-webhook]", JSON.stringify(entry)),
   }, process.env);
