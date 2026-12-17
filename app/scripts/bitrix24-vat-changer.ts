@@ -251,6 +251,7 @@ async function main(): Promise<void> {
   }
 
   if (command === "set") {
+    assertVatWriteEnabled();
     if (confirmValue !== DEAL_CONFIRM_VALUE) {
       throw new Error(
         `Tryb set wymaga potwierdzenia: npm run bitrix:vat:set -- --deal-id=3 --rate=23 --confirm=${DEAL_CONFIRM_VALUE}`
@@ -398,6 +399,11 @@ async function main(): Promise<void> {
   throw new Error(
     "Nieznane polecenie. Dostępne: audit, plan, apply, verify, preview, set."
   );
+}
+
+// Temporary fail-closed gate until the shared VAT write path is verified.
+function assertVatWriteEnabled(): void {
+  throw new Error("VAT_SET_DISABLED: use preview; financial write path requires migration.");
 }
 
 async function prepareDealVatChange(
