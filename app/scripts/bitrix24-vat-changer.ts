@@ -1,4 +1,12 @@
 import path from "node:path";
+import fs from "node:fs";
+import { randomUUID } from "node:crypto";
+import { Bitrix24Client } from "../src/integrations/bitrix24/Bitrix24Client";
+import { getBitrix24Config } from "../src/integrations/bitrix24/Bitrix24Config";
+import { Bitrix24PaymentScheduleSyncService } from "../src/integrations/bitrix24/Bitrix24PaymentScheduleSyncService";
+import { getCalculatorInquiryDatabasePool } from "../src/inquiries/repositories/PostgresCalculatorInquiryDatabase";
+import { runPaymentScheduleWithDealLock } from "../src/lib/payment-schedule-deal-lock";
+import { runVerifiedVatWrite, type VatRowSnapshot } from "./bitrix24/vat-write-safety";
 import {
   VAT_CHANGER_USER_FIELDS,
   getEntityId,
@@ -21,10 +29,7 @@ import {
   validateVatRate,
   type VatChangePreview,
 } from "../src/lib/vat-changer";
-import {
-  formatBitrixMoney,
-  PAYMENT_SCHEDULE_305020,
-} from "../src/lib/payment-schedule";
+import { formatBitrixMoney } from "../src/lib/payment-schedule";
 
 const FIELDS_CONFIRM_VALUE = "MOONGLASS-VAT-CHANGER-FIELDS";
 const DEAL_CONFIRM_VALUE = "MOONGLASS-VAT-CHANGE-DEAL";
@@ -45,14 +50,8 @@ const VAT_FIELDS = {
   summary: "UF_CRM_DEAL_MG_VAT_CHANGE_SUMMARY",
 } as const;
 
-const PAYMENT_FIELDS = {
-  serverTotalGross: "UF_CRM_DEAL_MG_SERVER_TOTAL_GROSS",
-  advancePercent: "UF_CRM_DEAL_MG_ADVANCE_PERCENT",
-  advanceAmount: "UF_CRM_DEAL_MG_ADVANCE_AMOUNT",
-  remainingAmount: "UF_CRM_DEAL_MG_REMAINING_AMOUNT",
-  stage2Amount: "UF_CRM_DEAL_MG_PAYMENT_STAGE2_AMOUNT",
-  stage3Amount: "UF_CRM_DEAL_MG_PAYMENT_STAGE3_AMOUNT",
-} as const;
+const SERVER_TOTAL_GROSS = "UF_CRM_DEAL_MG_SERVER_TOTAL_GROSS";
+const VAT_METADATA_FIELDS = [...Object.values(VAT_FIELDS), SERVER_TOTAL_GROSS] as const;
 
 interface FieldStatus {
   key: string;
@@ -91,6 +90,10 @@ interface VatFieldsVerify extends VatFieldsAudit {
 
 interface ProductRowResult {
   id?: number | string;
+  ownerId?: number | string;
+  ownerType?: string;
+  storeId?: number | string;
+  xmlId?: string;
   productId?: number | string;
   productName?: string;
   price?: number | string;
@@ -134,10 +137,7 @@ interface PreparedDealVatChange {
   dealId: number;
   currency: string;
   preview: VatChangePreview;
-  originalDeal: Record<string, unknown>;
   originalRows: ProductRowResult[];
-  originalPayloadRows: Record<string, unknown>[];
-  newPayloadRows: Record<string, unknown>[];
 }
 
 async function main(): Promise<void> {
@@ -251,149 +251,138 @@ async function main(): Promise<void> {
   }
 
   if (command === "set") {
-    assertVatWriteEnabled();
     if (confirmValue !== DEAL_CONFIRM_VALUE) {
       throw new Error(
         `Tryb set wymaga potwierdzenia: npm run bitrix:vat:set -- --deal-id=3 --rate=23 --confirm=${DEAL_CONFIRM_VALUE}`
       );
     }
 
+    const dealId = readPositiveIntegerArgument("--deal-id");
+    // Restricted rollout: explicitly select one dedicated test deal in the
+    // invoking environment. No general production VAT writes yet.
+    if (process.env.MOONGLASS_VAT_PILOT_DEAL_ID !== String(dealId)) {
+      throw new Error("VAT_SET_PILOT_ONLY: set MOONGLASS_VAT_PILOT_DEAL_ID for a dedicated test deal.");
+    }
+    const config = getBitrix24Config();
+    if (!config.enabled || config.dealEntityTypeId !== DEAL_ENTITY_TYPE_ID ||
+        config.dealOwnerType !== DEAL_OWNER_TYPE ||
+        config.webhookUrl.trim().replace(/\/+$/, "") !== env.webhookUrl) {
+      throw new Error("VAT_BITRIX_CONFIG_MISMATCH");
+    }
     const verify = await buildVerify(provisioner);
     saveVerify(env.reportDir, verify);
-    if (!verify.ok) {
-      throw new Error("Najpierw zastosuj i zweryfikuj pola D6.5.3.");
-    }
+    if (!verify.ok) throw new Error("Najpierw zastosuj i zweryfikuj pola D6.5.3.");
 
-    const dealId = readPositiveIntegerArgument("--deal-id");
-    const prepared = await prepareDealVatChange(client, dealId);
-    const isCustom = !isStandardPolishVatRate(prepared.preview.newVatRate);
-    if (isCustom && !hasArgument("--allow-custom-rate")) {
-      throw new Error(
-        `Stawka ${prepared.preview.newVatRate}% nie jest standardowym presetem 0/5/8/23. Po potwierdzeniu księgowym uruchom ponownie z --allow-custom-rate.`
-      );
-    }
-
-    const timestamp = fileTimestamp(new Date());
-    const backupPath = path.join(
-      env.reportDir,
-      `vat-change-deal-${dealId}-backup-${timestamp}.json`
-    );
-    writeJson(backupPath, {
-      generatedAt: new Date().toISOString(),
-      portalHost: client.portalHost,
-      dealId,
-      originalDeal: prepared.originalDeal,
-      originalRows: prepared.originalRows,
-      rollbackPayloadRows: prepared.originalPayloadRows,
-    });
-
-    let productRowsChanged = false;
+    const service = new Bitrix24PaymentScheduleSyncService(new Bitrix24Client(config), config);
+    const pool = getCalculatorInquiryDatabasePool();
+    const pendingPath = path.join(env.reportDir, `vat-change-deal-${dealId}-PENDING.json`);
+    const runId = `${fileTimestamp(new Date())}-${randomUUID()}`;
+    const resultPath = path.join(env.reportDir, `vat-change-deal-${dealId}-result-${runId}.json`);
+    let journalCreated = false;
+    let resultReport: Record<string, unknown> | undefined;
     try {
-      await client.call<ProductRowsResult>("crm.item.productrow.set", {
-        ownerType: DEAL_OWNER_TYPE,
-        ownerId: dealId,
-        productRows: prepared.newPayloadRows,
-      });
-      productRowsChanged = true;
-
-      const updatedDeal = await waitForDealAmount(
-        client,
-        dealId,
-        prepared.preview.totals.newGross
-      );
-      const currency = readCurrency(updatedDeal, prepared.currency);
-      const definitions = await readDealFieldDefinitions(client);
-      const legacyLabel =
-        prepared.preview.newVatRate === 8 || prepared.preview.newVatRate === 23
-          ? `${prepared.preview.newVatRate}%`
-          : "Indywidualna";
-
-      const fields: Record<string, unknown> = {
-        [VAT_FIELDS.legacyRate]: getEnumValueId(
-          definitions,
-          VAT_FIELDS.legacyRate,
-          legacyLabel
-        ),
-        [VAT_FIELDS.documentRate]: prepared.preview.newVatRate,
-        [VAT_FIELDS.status]: getEnumValueId(
-          definitions,
-          VAT_FIELDS.status,
-          "Przeliczono — do weryfikacji"
-        ),
-        [VAT_FIELDS.changedAt]: new Date().toISOString(),
-        [VAT_FIELDS.summary]: formatVatChangeSummary(prepared.preview),
-        [PAYMENT_FIELDS.serverTotalGross]: formatBitrixMoney(
-          prepared.preview.totals.newGross,
-          currency
-        ),
-        [PAYMENT_FIELDS.advancePercent]: PAYMENT_SCHEDULE_305020.stage1Percent,
-        [PAYMENT_FIELDS.advanceAmount]: formatBitrixMoney(
-          prepared.preview.paymentSchedule.stage1Amount,
-          currency
-        ),
-        [PAYMENT_FIELDS.remainingAmount]: formatBitrixMoney(
-          prepared.preview.paymentSchedule.remainingAfterStage1,
-          currency
-        ),
-        [PAYMENT_FIELDS.stage2Amount]: formatBitrixMoney(
-          prepared.preview.paymentSchedule.stage2Amount,
-          currency
-        ),
-        [PAYMENT_FIELDS.stage3Amount]: formatBitrixMoney(
-          prepared.preview.paymentSchedule.stage3Amount,
-          currency
-        ),
-      };
-
-      await client.call("crm.item.update", {
-        entityTypeId: DEAL_ENTITY_TYPE_ID,
-        id: dealId,
-        fields,
-        useOriginalUfNames: "Y",
-      });
-
-      const resultPath = path.join(
-        env.reportDir,
-        `vat-change-deal-${dealId}-result.json`
-      );
-      writeJson(resultPath, {
-        generatedAt: new Date().toISOString(),
-        portalHost: client.portalHost,
-        dealId,
-        currency,
-        backupPath,
-        customRate: isCustom,
-        ...buildPreviewReport(prepared),
-      });
-
-      console.log(`VAT w Dealu #${dealId} został przeliczony na ${prepared.preview.newVatRate}%.`);
-      console.log(formatVatApplyMode(prepared.originalRows));
-      console.log(
-        `Brutto: ${prepared.preview.totals.currentGross.toFixed(2)} → ${prepared.preview.totals.newGross.toFixed(2)} ${currency}`
-      );
-      console.log(
-        `Raty 30/50/20: ${prepared.preview.paymentSchedule.stage1Amount.toFixed(2)} / ${prepared.preview.paymentSchedule.stage2Amount.toFixed(2)} / ${prepared.preview.paymentSchedule.stage3Amount.toFixed(2)} ${currency}`
-      );
-      console.log(`Backup: ${backupPath}`);
-      console.log(`Raport: ${resultPath}`);
-      return;
-    } catch (error) {
-      if (productRowsChanged) {
-        try {
-          await client.call<ProductRowsResult>("crm.item.productrow.set", {
-            ownerType: DEAL_OWNER_TYPE,
-            ownerId: dealId,
-            productRows: prepared.originalPayloadRows,
-          });
-          console.error("Zmiana nie została zakończona. Przywrócono poprzednie pozycje produktowe.");
-        } catch (rollbackError) {
-          console.error(
-            `UWAGA: automatyczne przywrócenie pozycji nie powiodło się. Użyj backupu ${backupPath}. ${formatError(rollbackError)}`
-          );
+      await runPaymentScheduleWithDealLock(() => pool, dealId, true, async assertLockHealthy => {
+        if (fs.existsSync(pendingPath)) throw new Error("VAT_PENDING_MANUAL_REVIEW: " + pendingPath);
+        const prepared = await prepareDealVatChange(client, dealId);
+        if (prepared.currency !== "PLN") throw new Error("VAT_PILOT_PLN_ONLY");
+        const isCustom = !isStandardPolishVatRate(prepared.preview.newVatRate);
+        if (isCustom && !hasArgument("--allow-custom-rate")) {
+          throw new Error("Niestandardowa stawka VAT wymaga --allow-custom-rate i potwierdzenia księgowego.");
         }
+        const originalRows = prepared.originalRows.map(row => snapshotVatRow(row, dealId));
+        const targetRows = originalRows.map((row, i) => ({
+          ...row,
+          gross: prepared.preview.rows[i].newUnitGross,
+          vat: prepared.preview.newVatRate,
+        }));
+        const definitions = await readDealFieldDefinitions(client);
+        const legacyLabel = [8, 23].includes(prepared.preview.newVatRate)
+          ? `${prepared.preview.newVatRate}%` : "Indywidualna";
+        const fields: Record<string, unknown> = {
+          [VAT_FIELDS.legacyRate]: getEnumValueId(definitions, VAT_FIELDS.legacyRate, legacyLabel),
+          [VAT_FIELDS.documentRate]: prepared.preview.newVatRate,
+          [VAT_FIELDS.status]: getEnumValueId(definitions, VAT_FIELDS.status, "Przeliczono — do weryfikacji"),
+          [VAT_FIELDS.changedAt]: new Date().toISOString(),
+          [VAT_FIELDS.summary]: formatVatChangeSummary(prepared.preview),
+          [SERVER_TOTAL_GROSS]: formatBitrixMoney(prepared.preview.totals.newGross, prepared.currency),
+        };
+        // Read original metadata using the same API as the metadata write.
+        const originalMetaDeal = await client.call<Record<string, unknown>>("crm.deal.get", { id: dealId });
+        const originalMetadata = snapshotVatMetadata(originalMetaDeal);
+        const targetMetadata = snapshotVatMetadata(fields);
+        if (hasArgument("--from-deal") && readArgument("--rate") === undefined &&
+            originalMetadata[VAT_FIELDS.documentRate] !== String(prepared.preview.newVatRate)) {
+          throw new Error("VAT_REQUESTED_RATE_CHANGED");
+        }
+
+        await runVerifiedVatWrite({
+          dealId, currency: prepared.currency,
+          originalGross: prepared.preview.totals.currentGross,
+          newGross: prepared.preview.totals.newGross,
+          originalRows, targetRows, originalMetadata, targetMetadata,
+        }, {
+          read: async () => {
+            const rows = await readProductRows(client, dealId);
+            const deal = await client.call<Record<string, unknown>>("crm.deal.get", { id: dealId });
+            const payment = await service.syncDeal(dealId, { apply: false });
+            // Do not mix snapshots representing different amounts or stages.
+            if (Number(deal.CATEGORY_ID) !== payment.categoryId ||
+                String(deal.STAGE_ID) !== payment.decision?.stage.statusId ||
+                String(deal.CURRENCY_ID) !== payment.decision?.currency ||
+                parseMoney(deal.OPPORTUNITY) !== payment.decision?.totalGross) {
+              throw new Error("VAT_DEAL_SNAPSHOT_CHANGED");
+            }
+            return { rows: rows.map(row => snapshotVatRow(row, dealId)), payment,
+              metadata: snapshotVatMetadata(deal) };
+          },
+          beforeWrite: () => {
+            assertLockHealthy();
+            fs.mkdirSync(env.reportDir, { recursive: true });
+            fs.writeFileSync(pendingPath, JSON.stringify({
+              runId, status: "PENDING_MANUAL_REVIEW_IF_NOT_COMPLETED",
+              generatedAt: new Date().toISOString(), portalHost: client.portalHost,
+              dealId, originalRows: prepared.originalRows, originalMetadata,
+              targetRows, targetMetadata, ...buildPreviewReport(prepared),
+            }, null, 2), { encoding: "utf8", flag: "wx" });
+            journalCreated = true;
+          },
+          writeRow: async row => {
+            assertLockHealthy();
+            // Update existing row by ID, never replace/delete the collection.
+            const result = await client.call<{ productRow?: ProductRowResult }>(
+              "crm.item.productrow.update", {
+                id: row.id, fields: { price: row.gross, taxRate: row.vat, taxIncluded: row.taxIncluded },
+              });
+            if (Number(result?.productRow?.id) !== row.id) throw new Error("VAT_ROW_WRITE_UNVERIFIED");
+          },
+          writeMetadata: async () => {
+            assertLockHealthy();
+            const result = await client.call<boolean>("crm.deal.update", { id: dealId, fields });
+            if (result !== true) throw new Error("VAT_METADATA_WRITE_UNVERIFIED");
+          },
+          syncPayment: expectedDeal => service.syncDeal(dealId, { apply: true, expectedDeal, assertWriteAllowed: assertLockHealthy }),
+        });
+        resultReport = {
+          generatedAt: new Date().toISOString(), portalHost: client.portalHost,
+          runId, dealId, status: "VERIFIED",
+          pendingPath, customRate: isCustom, ...buildPreviewReport(prepared),
+        };
+        console.log(formatVatApplyMode(prepared.originalRows));
+      });
+      if (!resultReport) throw new Error("VAT_RESULT_MISSING");
+      writeJson(resultPath, resultReport);
+      // Only clear the pending marker after the database lock completed.
+      fs.renameSync(pendingPath, path.join(env.reportDir, `vat-change-deal-${dealId}-verified-${runId}.json`));
+      console.log(`VAT w Dealu #${dealId} — pozycje, kwota i raty zweryfikowane. Raport: ${resultPath}`);
+    } catch (error) {
+      if (journalCreated) {
+        console.error("VAT_MANUAL_REVIEW_REQUIRED: " + pendingPath + " — nie ponawiaj ani nie przywracaj automatycznie.");
       }
       throw error;
+    } finally {
+      await pool.end();
     }
+    return;
   }
 
   throw new Error(
@@ -401,33 +390,21 @@ async function main(): Promise<void> {
   );
 }
 
-// Temporary fail-closed gate until the shared VAT write path is verified.
-function assertVatWriteEnabled(): void {
-  throw new Error("VAT_SET_DISABLED: use preview; financial write path requires migration.");
-}
-
 async function prepareDealVatChange(
   client: ProvisionerBitrixClient,
   dealId: number
 ): Promise<PreparedDealVatChange> {
-  const [dealResult, rowsResult] = await Promise.all([
+  const [dealResult, rows] = await Promise.all([
     client.call<DealItemResult>("crm.item.get", {
       entityTypeId: DEAL_ENTITY_TYPE_ID,
       id: dealId,
       useOriginalUfNames: "Y",
     }),
-    client.call<ProductRowsResult>("crm.item.productrow.list", {
-      filter: {
-        "=ownerType": DEAL_OWNER_TYPE,
-        "=ownerId": dealId,
-      },
-      order: { sort: "asc" },
-    }),
+    readProductRows(client, dealId),
   ]);
 
   const deal = dealResult.item;
   if (!deal) throw new Error(`Nie udało się odczytać Deala #${dealId}.`);
-  const rows = rowsResult.productRows ?? [];
   if (rows.length === 0) {
     throw new Error(`Deal #${dealId} nie ma pozycji produktowych.`);
   }
@@ -464,32 +441,8 @@ async function prepareDealVatChange(
     dealId,
     currency: readCurrency(deal, "PLN"),
     preview,
-    originalDeal: deal,
     originalRows: rows,
-    originalPayloadRows: rows.map((row, index) =>
-      createProductRowPayload(
-        row,
-        parseMoney(row.price),
-        parseVatRate(row.taxRate),
-        normalizeTaxIncluded(row.taxIncluded),
-        index
-      )
-    ),
-    newPayloadRows: rows.map((row, index) => {
-      const taxIncluded = normalizeTaxIncluded(row.taxIncluded);
 
-      // Pole price REST zawsze zawiera podatek. Aby zachować netto przy
-      // zmianie stawki, zapisujemy nowe brutto również dla TAX_INCLUDED=N.
-      const price = preview.rows[index].newUnitGross;
-
-      return createProductRowPayload(
-        row,
-        price,
-        preview.newVatRate,
-        taxIncluded,
-        index
-      );
-    }),
   };
 }
 
@@ -552,33 +505,6 @@ function parseOptionalMoney(value: unknown): number | null {
   }
 
   return parseMoney(value);
-}
-
-function createProductRowPayload(
-  row: ProductRowResult,
-  price: number,
-  taxRate: number,
-  taxIncluded: "Y" | "N",
-  index: number
-): Record<string, unknown> {
-  const productId = Number(row.productId);
-  const productName = String(row.productName ?? "").trim();
-  const measureCode = Number(row.measureCode);
-  const sort = Number(row.sort);
-
-  return {
-    ...(Number.isFinite(productId) && productId > 0 ? { productId } : {}),
-    ...(productName ? { productName } : {}),
-    price: roundMoney(price),
-    quantity: parsePositiveNumber(row.quantity ?? 1, "Ilość"),
-    discountTypeId: 2,
-    discountRate: 0,
-    discountSum: 0,
-    taxRate: validateVatRate(taxRate),
-    taxIncluded,
-    ...(Number.isFinite(measureCode) && measureCode > 0 ? { measureCode } : {}),
-    sort: Number.isFinite(sort) && sort > 0 ? sort : (index + 1) * 10,
-  };
 }
 
 function assertSupportedProductRow(row: ProductRowResult, index: number): void {
@@ -653,31 +579,74 @@ function getEnumValueId(
   return id;
 }
 
-async function waitForDealAmount(
-  client: ProvisionerBitrixClient,
-  dealId: number,
-  expectedGross: number
-): Promise<Record<string, unknown>> {
-  let lastItem: Record<string, unknown> | undefined;
-  for (let attempt = 1; attempt <= 10; attempt += 1) {
-    const result = await client.call<DealItemResult>("crm.item.get", {
-      entityTypeId: DEAL_ENTITY_TYPE_ID,
-      id: dealId,
-      useOriginalUfNames: "Y",
-    });
-    lastItem = result.item;
-    if (lastItem && nearlyEqual(parseMoney(getRecordValue(lastItem, "opportunity")), expectedGross)) {
-      return lastItem;
-    }
-    if (attempt < 10) await sleep(attempt * 350);
+async function readProductRows(client: ProvisionerBitrixClient, dealId: number): Promise<ProductRowResult[]> {
+  const response = await client.callWithMeta<ProductRowsResult>("crm.item.productrow.list", {
+    filter: { "=ownerType": DEAL_OWNER_TYPE, "=ownerId": dealId },
+    order: { sort: "asc", id: "asc" }, start: 0,
+  });
+  const rows = response.result?.productRows;
+  if (!Array.isArray(rows) || !rows.length || response.next != null ||
+      response.total == null || Number(response.total) !== rows.length || rows.length > 50) {
+    throw new Error("VAT_PRODUCT_ROWS_INCOMPLETE: expected one complete page (max 50 rows).");
   }
+  return rows;
+}
 
-  const actual = lastItem
-    ? parseMoney(getRecordValue(lastItem, "opportunity"))
-    : Number.NaN;
-  throw new Error(
-    `Bitrix24 nie przeliczył kwoty Deala zgodnie z oczekiwaniem. Oczekiwano ${expectedGross.toFixed(2)}, otrzymano ${Number.isFinite(actual) ? actual.toFixed(2) : "brak"}.`
-  );
+function strictNumber(value: unknown): number {
+  if ((typeof value !== "number" && typeof value !== "string") ||
+      String(value).trim() === "" || !Number.isFinite(Number(value))) {
+    throw new Error("VAT_ROW_NUMBER_MISSING_OR_INVALID");
+  }
+  return Number(value);
+}
+
+function snapshotVatRow(row: ProductRowResult, dealId: number): VatRowSnapshot {
+  const id = strictNumber(row.id);
+  if (!Number.isSafeInteger(id) || id <= 0 ||
+      Number(row.ownerId) !== dealId || row.ownerType !== "D" ||
+      !["Y", "N"].includes(String(row.taxIncluded))) {
+    throw new Error("VAT_ROW_IDENTITY_INVALID");
+  }
+  const discountRate = strictNumber(row.discountRate);
+  const discountSum = strictNumber(row.discountSum);
+  const gross = strictNumber(row.price);
+  const net = strictNumber(row.priceExclusive);
+  const quantity = strictNumber(row.quantity);
+  if (discountRate !== 0 || discountSum !== 0 || gross < 0 || net < 0 || quantity <= 0 ||
+      Math.abs(roundMoney(gross) - gross) > 0.000001 ||
+      Math.abs(roundMoney(net) - net) > 0.000001) {
+    throw new Error("VAT_ROW_UNSUPPORTED: discount, precision or price invalid.");
+  }
+  if (!String(row.productName ?? "").trim()) throw new Error("VAT_ROW_NAME_MISSING");
+  return {
+    id, ownerId: dealId, ownerType: "D",
+    productId: String(row.productId ?? ""), productName: String(row.productName),
+    quantity, gross: roundMoney(gross), net: roundMoney(net),
+    vat: row.taxRate === null ? null : validateVatRate(strictNumber(row.taxRate)),
+    taxIncluded: String(row.taxIncluded), discountRate, discountSum,
+    discountTypeId: String(row.discountTypeId ?? ""), measureCode: String(row.measureCode ?? ""),
+    sort: String(row.sort ?? ""), storeId: String(row.storeId ?? ""), xmlId: String(row.xmlId ?? ""),
+  };
+}
+
+function snapshotVatMetadata(deal: Record<string, unknown>): Record<string, string> {
+  return Object.fromEntries(VAT_METADATA_FIELDS.map(key => {
+    const raw = getRecordValue(deal, key);
+    if (raw === undefined) throw new Error("VAT_METADATA_FIELD_MISSING: " + key);
+    if (raw === null || raw === "") return [key, ""];
+    if (key === VAT_FIELDS.changedAt) {
+      const ms = Date.parse(String(raw));
+      if (!Number.isFinite(ms)) throw new Error("VAT_METADATA_DATE_INVALID");
+      return [key, String(Math.floor(ms / 1000))];
+    }
+    if (key === VAT_FIELDS.documentRate) return [key, String(strictNumber(raw))];
+    if (key === SERVER_TOTAL_GROSS) {
+      const parts = String(raw).split("|");
+      if (parts.length !== 2 || parts[1] !== "PLN") throw new Error("VAT_METADATA_CURRENCY_INVALID");
+      return [key, formatBitrixMoney(strictNumber(parts[0]), "PLN")];
+    }
+    return [key, String(raw).replace(/\r\n/g, "\n")];
+  }));
 }
 
 async function buildAudit(
@@ -965,10 +934,6 @@ function normalize(value: unknown): string {
     .toLowerCase();
 }
 
-function nearlyEqual(left: number, right: number): boolean {
-  return Math.abs(left - right) <= 0.05;
-}
-
 function roundMoney(value: number): number {
   return Math.round((value + Number.EPSILON) * 100) / 100;
 }
@@ -979,14 +944,6 @@ function fileTimestamp(value: Date): string {
 
 function escapeMarkdown(value: string): string {
   return value.replace(/\|/g, "\\|").replace(/\r?\n/g, " ");
-}
-
-function formatError(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 main().catch((error) => {

@@ -13,9 +13,9 @@ export async function runPaymentScheduleWithDealLock<T>(
   getPool: () => Pool,
   dealId: number,
   apply: boolean,
-  operation: () => Promise<T>,
+  operation: (assertLockHealthy: () => void) => Promise<T>,
 ): Promise<T> {
-  if (!apply) return operation();
+  if (!apply) return operation(() => undefined);
   if (!Number.isSafeInteger(dealId) || dealId < 1 || dealId > MAX_DEAL_ID) {
     throw new Error("PAYMENT_LOCK_INVALID_DEAL_ID");
   }
@@ -34,9 +34,12 @@ export async function runPaymentScheduleWithDealLock<T>(
     await client.query("SELECT pg_advisory_xact_lock($1::integer, $2::integer)", [
       PAYMENT_LOCK_NAMESPACE, dealId,
     ]);
-    if (connectionFailed) throw new Error("PAYMENT_LOCK_CONNECTION_LOST");
+    const assertLockHealthy = () => {
+      if (connectionFailed) throw new Error("PAYMENT_LOCK_CONNECTION_LOST");
+    };
+    assertLockHealthy();
 
-    const result = await operation();
+    const result = await operation(assertLockHealthy);
     if (connectionFailed) throw new Error("PAYMENT_LOCK_CONNECTION_LOST");
     await client.query("COMMIT");
     transactionOpen = false;

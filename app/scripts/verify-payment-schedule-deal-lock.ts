@@ -54,6 +54,12 @@ async function main() {
   check(await fails(() => run(rollback.getPool, 209, true, rollback.operation)) && rollback.operations() === 0 && rollback.released() === true, "failed rollback destroys connection");
   const lost = fake();
   check(await fails(() => run(lost.getPool, 209, true, async () => { await lost.operation(); lost.client.emit("error", new Error("lost")); return 42; })) && lost.operations() === 1 && !lost.calls.includes("COMMIT") && lost.released() === true, "connection loss is not reported as success");
+  const lostBeforeWrite = fake();
+  check(await fails(() => run(lostBeforeWrite.getPool, 209, true, async (assertLockHealthy) => {
+    lostBeforeWrite.client.emit("error", new Error("lost"));
+    assertLockHealthy();
+    return lostBeforeWrite.operation();
+  })) && lostBeforeWrite.operations() === 0, "lock health guard blocks next external write");
   console.log(`PAYMENT DEAL LOCK PASS: ${count}`);
 }
 main().catch((error: unknown) => { console.error(error); process.exitCode = 1; });

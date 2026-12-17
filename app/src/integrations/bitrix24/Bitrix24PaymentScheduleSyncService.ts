@@ -33,6 +33,12 @@ export interface Bitrix24PaymentScheduleSyncResult {
   decision?: PaymentScheduleSyncDecision;
 }
 
+interface PaymentSyncOptions {
+  apply: boolean;
+  expectedDeal?: { totalGross: number; currency: string; categoryId: number; stageId: string };
+  assertWriteAllowed?: () => void;
+}
+
 // Serialize writes for the same deal within this Node process only.
 const dealQueues = new Map<number, Promise<void>>();
 
@@ -44,7 +50,7 @@ export class Bitrix24PaymentScheduleSyncService {
 
   async syncDeal(
     dealId: number,
-    options: { apply: boolean }
+    options: PaymentSyncOptions
   ): Promise<Bitrix24PaymentScheduleSyncResult> {
     if (!options.apply) return this.syncOnce(dealId, options);
     const previous = dealQueues.get(dealId) ?? Promise.resolve();
@@ -56,7 +62,7 @@ export class Bitrix24PaymentScheduleSyncService {
   }
 
   private async syncOnce(
-    dealId: number, options: { apply: boolean }
+    dealId: number, options: PaymentSyncOptions
   ): Promise<Bitrix24PaymentScheduleSyncResult> {
     const deal = await this.getDeal(dealId);
     const categoryId = parseCategoryId(deal.CATEGORY_ID ?? deal.categoryId);
@@ -97,6 +103,13 @@ export class Bitrix24PaymentScheduleSyncService {
       stages,
     });
 
+    const expected = options.expectedDeal;
+    if (expected && (expected.categoryId !== categoryId ||
+        expected.stageId !== stageId || expected.currency !== decision.currency ||
+        expected.totalGross !== decision.totalGross)) {
+      throw new Error("PAYMENT_EXPECTED_DEAL_CHANGED");
+    }
+
     if (options.apply && decision.action === "needs_update") {
       // Re-read immediately before writing. Bitrix has no atomic compare-and-set
       // here: this reduces, but does not eliminate, the race with external edits.
@@ -108,6 +121,7 @@ export class Bitrix24PaymentScheduleSyncService {
           salesPipelineName: this.config.salesPipelineName, categoryId,
         };
       }
+      options.assertWriteAllowed?.();
       await this.updateDeal(dealId, decision.fieldsToUpdate);
       // A successful API response is not proof that all fields were persisted.
       // Never replay the write when verification fails.

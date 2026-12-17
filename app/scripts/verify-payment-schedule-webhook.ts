@@ -93,6 +93,23 @@ async function main() {
     catch (error) { unverified = error instanceof Error && error.message === "PAYMENT_WRITE_UNVERIFIED"; }
     check(unverified && b.writes() === 1, `postwrite: ${name}`);
   }
+  const expectedDeal = { totalGross: 32926.72, currency: "PLN", categoryId: 0, stageId: "MG_MEASDONE" };
+  for (const [name, changed] of Object.entries({
+    total: { totalGross: 33000 }, currency: { currency: "EUR" },
+    pipeline: { categoryId: 1 }, stage: { stageId: "MG_NEW" },
+  })) {
+    const b = fake(); let denied = false;
+    try { await b.service.syncDeal(123, { apply: true, expectedDeal: { ...expectedDeal, ...changed } }); }
+    catch (error) { denied = error instanceof Error && error.message === "PAYMENT_EXPECTED_DEAL_CHANGED"; }
+    check(denied && b.writes() === 0, "expected VAT deal mismatch: " + name);
+  }
+  const lockLost = fake(); let blocked = false;
+  try { await lockLost.service.syncDeal(123, { apply: true, expectedDeal, assertWriteAllowed: () => { throw new Error("LOCK_LOST"); } }); }
+  catch (error) { blocked = error instanceof Error && error.message === "LOCK_LOST"; }
+  check(blocked && lockLost.writes() === 0, "payment write blocked by lock guard");
+  const expectedMatch = fake();
+  check((await expectedMatch.service.syncDeal(123, { apply: true, expectedDeal })).applied && expectedMatch.writes() === 1,
+    "expected VAT deal matches");
   console.log(`PAYMENT WEBHOOK PASS: ${count}`);
 }
 main().catch((error: unknown) => { console.error(error); process.exitCode = 1; });
