@@ -33,6 +33,8 @@ import type {
   Bitrix24ItemAddResponse,
 } from "@/integrations/bitrix24/Bitrix24Types";
 import { CalculatorInquiryBitrix24SyncStore } from "./CalculatorInquiryBitrix24SyncStore";
+import { getCalculatorInquiryDatabasePool } from "@/inquiries/repositories/PostgresCalculatorInquiryDatabase";
+import { registerCreatedInquiryPaymentSchedule } from "./CreatedInquiryPaymentScheduleRegistration";
 
 const DEAL_FIELDS = {
   webInquiryId: "UF_CRM_DEAL_MG_WEB_INQUIRY_ID",
@@ -146,14 +148,33 @@ export class CalculatorInquiryBitrix24SyncService {
         inquiry, metadata, onCrmWrite
       );
 
-      dealId = await this.ensureDeal(
+      const created = await this.ensureDeal(
         inquiry, contactId, metadata, onCrmWrite
       );
+      dealId = created.id;
       await this.clearDealCloseDateSafely(dealId);
       await this.setProductRows(inquiry, dealId, metadata.measureCode);
-      await this.markDealAsSynced(dealId, metadata);
+      const syncedStatus = await this.markDealAsSynced(dealId, metadata);
       databaseSuccessStarted = true;
       await this.store.markSuccess(inquiry.id, contactId, dealId);
+
+      // Registration is an independently guarded, DB-only follow-up. Never
+      // turn a completed inquiry into a failed/retryable CRM creation.
+      try {
+        await registerCreatedInquiryPaymentSchedule({
+          inquiryId: inquiry.id, contactId, dealId, fields: created.fields, syncedStatus,
+        }, {
+          // Limit the new follow-up's CRM reads; never retry the registration.
+          client: new Bitrix24Client({
+            ...this.config, requestTimeoutMs: Math.min(this.config.requestTimeoutMs, 5_000), retryCount: 0,
+          }),
+          config: this.config, getPool: getCalculatorInquiryDatabasePool,
+        });
+      } catch {
+        console.info("[payment-schedule-inquiry-registration]", JSON.stringify({
+          dealId, result: "review_required", reason: "REGISTRATION_UNVERIFIED",
+        }));
+      }
 
       return { status: "synced", contactId, dealId };
     } catch (error) {
@@ -313,7 +334,7 @@ export class CalculatorInquiryBitrix24SyncService {
     contactId: number,
     metadata: Bitrix24RuntimeMetadata,
     onCrmWrite: () => void
-  ): Promise<number> {
+  ): Promise<{ id: number; fields: Record<string, unknown> }> {
     // Recheck immediately before the creation attempt.
     await this.assertNoExistingDeal(inquiry.id);
 
@@ -341,7 +362,7 @@ export class CalculatorInquiryBitrix24SyncService {
       throw new Error("DEAL_CREATION_RESULT_UNVERIFIED");
     }
 
-    return id;
+    return { id, fields };
   }
 
   private buildDealFields(
@@ -523,21 +544,21 @@ export class CalculatorInquiryBitrix24SyncService {
   private async markDealAsSynced(
     dealId: number,
     metadata: Bitrix24RuntimeMetadata
-  ): Promise<void> {
+  ): Promise<string | number> {
+    const syncedStatus = getEnumValueId(
+      metadata.dealFields, DEAL_FIELDS.syncStatus, "Zsynchronizowano"
+    );
     await this.client.call("crm.item.update", {
       entityTypeId: this.config.dealEntityTypeId,
       id: dealId,
       fields: {
-        [DEAL_FIELDS.syncStatus]: getEnumValueId(
-          metadata.dealFields,
-          DEAL_FIELDS.syncStatus,
-          "Zsynchronizowano"
-        ),
+        [DEAL_FIELDS.syncStatus]: syncedStatus,
         [DEAL_FIELDS.syncedAt]: new Date().toISOString(),
         [DEAL_FIELDS.syncError]: "",
       },
       useOriginalUfNames: "Y",
     });
+    return syncedStatus;
   }
 
   private async markDealAsFailedSafely(
