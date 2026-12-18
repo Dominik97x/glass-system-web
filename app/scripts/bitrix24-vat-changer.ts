@@ -1,12 +1,13 @@
 import path from "node:path";
 import fs from "node:fs";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { Bitrix24Client } from "../src/integrations/bitrix24/Bitrix24Client";
 import { getBitrix24Config } from "../src/integrations/bitrix24/Bitrix24Config";
 import { Bitrix24PaymentScheduleSyncService } from "../src/integrations/bitrix24/Bitrix24PaymentScheduleSyncService";
 import { getCalculatorInquiryDatabasePool } from "../src/inquiries/repositories/PostgresCalculatorInquiryDatabase";
 import { runPaymentScheduleWithDealLock } from "../src/lib/payment-schedule-deal-lock";
-import { runVerifiedVatWrite, type VatRowSnapshot } from "./bitrix24/vat-write-safety";
+import { createPaymentScheduleManagement, currentScheduleFingerprint } from "../src/lib/payment-schedule-management";
+import { pinVatManagement, runVerifiedVatWrite, type VatRowSnapshot } from "./bitrix24/vat-write-safety";
 import {
   VAT_CHANGER_USER_FIELDS,
   getEntityId,
@@ -253,7 +254,7 @@ async function main(): Promise<void> {
   if (command === "set") {
     if (confirmValue !== DEAL_CONFIRM_VALUE) {
       throw new Error(
-        `Tryb set wymaga potwierdzenia: npm run bitrix:vat:set -- --deal-id=3 --rate=23 --confirm=${DEAL_CONFIRM_VALUE}`
+        `Tryb set wymaga potwierdzenia: npm run bitrix:vat:set -- --deal-id=3 --rate=23 --expected-db=HASH --confirm=${DEAL_CONFIRM_VALUE}`
       );
     }
 
@@ -262,6 +263,10 @@ async function main(): Promise<void> {
     // invoking environment. No general production VAT writes yet.
     if (process.env.MOONGLASS_VAT_PILOT_DEAL_ID !== String(dealId)) {
       throw new Error("VAT_SET_PILOT_ONLY: set MOONGLASS_VAT_PILOT_DEAL_ID for a dedicated test deal.");
+    }
+    const expectedDb = readArgument("--expected-db");
+    if (!expectedDb || !/^[a-f0-9]{64}$/.test(expectedDb)) {
+      throw new Error("VAT_EXPECTED_DATABASE_REQUIRED");
     }
     const config = getBitrix24Config();
     if (!config.enabled || config.dealEntityTypeId !== DEAL_ENTITY_TYPE_ID ||
@@ -281,7 +286,22 @@ async function main(): Promise<void> {
     let journalCreated = false;
     let resultReport: Record<string, unknown> | undefined;
     try {
-      await runPaymentScheduleWithDealLock(() => pool, dealId, true, async assertLockHealthy => {
+      await runPaymentScheduleWithDealLock(() => pool, dealId, true, async (assertLockHealthy, lockedClient) => {
+        if (!lockedClient) throw new Error("VAT_LOCKED_CLIENT_REQUIRED");
+        const identity = (await lockedClient.query(
+          "SELECT current_database() AS db,current_user AS role_name,inet_server_addr()::text AS addr,inet_server_port() AS port"
+        )).rows[0];
+        if (!identity || typeof identity.db !== "string" || typeof identity.role_name !== "string" ||
+            createHash("sha256").update(JSON.stringify([identity.db, identity.role_name, identity.addr, identity.port])).digest("hex") !== expectedDb) {
+          throw new Error("VAT_DATABASE_IDENTITY_MISMATCH");
+        }
+        const query = (sql: string, values: (string | number)[]) => {
+          assertLockHealthy();
+          return lockedClient.query(sql, values);
+        };
+        const registry = createPaymentScheduleManagement(client.portalHost, query, query);
+        const management = await pinVatManagement(registry, dealId);
+        const paymentOptions = { webhookSafety: true, management, assertWriteAllowed: assertLockHealthy };
         if (fs.existsSync(pendingPath)) throw new Error("VAT_PENDING_MANUAL_REVIEW: " + pendingPath);
         const prepared = await prepareDealVatChange(client, dealId);
         if (prepared.currency !== "PLN") throw new Error("VAT_PILOT_PLN_ONLY");
@@ -324,7 +344,7 @@ async function main(): Promise<void> {
           read: async () => {
             const rows = await readProductRows(client, dealId);
             const deal = await client.call<Record<string, unknown>>("crm.deal.get", { id: dealId });
-            const payment = await service.syncDeal(dealId, { apply: false });
+            const payment = await service.syncDeal(dealId, { apply: false, ...paymentOptions });
             // Do not mix snapshots representing different amounts or stages.
             if (Number(deal.CATEGORY_ID) !== payment.categoryId ||
                 String(deal.STAGE_ID) !== payment.decision?.stage.statusId ||
@@ -333,15 +353,17 @@ async function main(): Promise<void> {
               throw new Error("VAT_DEAL_SNAPSHOT_CHANGED");
             }
             return { rows: rows.map(row => snapshotVatRow(row, dealId)), payment,
-              metadata: snapshotVatMetadata(deal) };
+              metadata: snapshotVatMetadata(deal),
+              registryFingerprint: await management.read(dealId),
+              scheduleFingerprint: currentScheduleFingerprint(deal, dealId) };
           },
-          beforeWrite: () => {
+          beforeWrite: baselineFingerprint => {
             assertLockHealthy();
             fs.mkdirSync(env.reportDir, { recursive: true });
             fs.writeFileSync(pendingPath, JSON.stringify({
               runId, status: "PENDING_MANUAL_REVIEW_IF_NOT_COMPLETED",
               generatedAt: new Date().toISOString(), portalHost: client.portalHost,
-              dealId, originalRows: prepared.originalRows, originalMetadata,
+              dealId, baselineFingerprint, originalRows: prepared.originalRows, originalMetadata,
               targetRows, targetMetadata, ...buildPreviewReport(prepared),
             }, null, 2), { encoding: "utf8", flag: "wx" });
             journalCreated = true;
@@ -360,9 +382,11 @@ async function main(): Promise<void> {
             const result = await client.call<boolean>("crm.deal.update", { id: dealId, fields });
             if (result !== true) throw new Error("VAT_METADATA_WRITE_UNVERIFIED");
           },
-          syncPayment: expectedDeal => service.syncDeal(dealId, { apply: true, expectedDeal, assertWriteAllowed: assertLockHealthy }),
+          syncPayment: expectedDeal => service.syncDeal(dealId, { apply: true, expectedDeal, ...paymentOptions }),
         });
+        const verifiedFingerprint = await management.read(dealId);
         resultReport = {
+          scheduleFingerprint: verifiedFingerprint,
           generatedAt: new Date().toISOString(), portalHost: client.portalHost,
           runId, dealId, status: "VERIFIED",
           pendingPath, customRate: isCustom, ...buildPreviewReport(prepared),
@@ -373,7 +397,7 @@ async function main(): Promise<void> {
       writeJson(resultPath, resultReport);
       // Only clear the pending marker after the database lock completed.
       fs.renameSync(pendingPath, path.join(env.reportDir, `vat-change-deal-${dealId}-verified-${runId}.json`));
-      console.log(`VAT w Dealu #${dealId} — pozycje, kwota i raty zweryfikowane. Raport: ${resultPath}`);
+      console.log(`VAT w Dealu #${dealId} — pozycje, kwota, raty i rejestr zweryfikowane. Raport: ${resultPath}`);
     } catch (error) {
       if (journalCreated) {
         console.error("VAT_MANUAL_REVIEW_REQUIRED: " + pendingPath + " — nie ponawiaj ani nie przywracaj automatycznie.");

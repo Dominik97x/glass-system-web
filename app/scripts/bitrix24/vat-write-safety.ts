@@ -1,5 +1,36 @@
 import type { Bitrix24PaymentScheduleSyncResult } from "../../src/integrations/bitrix24/Bitrix24PaymentScheduleSyncService";
 
+import { expectedScheduleFingerprint, type PaymentScheduleManagement } from "../../src/lib/payment-schedule-management";
+
+// Keep one registered baseline for the entire VAT operation. No adoption, even
+// if an unrelated writer deletes or replaces the registry entry mid-operation.
+export async function pinVatManagement(
+  registry: PaymentScheduleManagement, dealId: number,
+): Promise<PaymentScheduleManagement> {
+  const baseline = await registry.read(dealId);
+  if (!baseline) throw new Error("VAT_MANAGED_SCHEDULE_REQUIRED");
+  registry.assertWritable();
+  let pinned = baseline;
+  let replaced = false;
+  return {
+    async read(id) {
+      if (id !== dealId) throw new Error("VAT_MANAGEMENT_WRONG_DEAL");
+      const fingerprint = await registry.read(id);
+      if (fingerprint !== pinned) throw new Error("VAT_MANAGEMENT_RECORD_CHANGED");
+      return fingerprint;
+    },
+    assertWritable() { registry.assertWritable(); },
+    async replace(id, previous, next) {
+      if (id !== dealId || previous !== pinned || replaced) {
+        throw new Error("VAT_MANAGEMENT_REPLACEMENT_FORBIDDEN");
+      }
+      await registry.replace(id, pinned, next);
+      pinned = next;
+      replaced = true;
+    },
+  };
+}
+
 export interface VatRowSnapshot {
   id: number;
   ownerId: number;
@@ -24,6 +55,8 @@ export interface VatWriteState {
   rows: VatRowSnapshot[];
   payment: Bitrix24PaymentScheduleSyncResult;
   metadata: Record<string, string>;
+  registryFingerprint: string | null;
+  scheduleFingerprint: string | null;
 }
 
 export interface VatWritePlan {
@@ -39,7 +72,7 @@ export interface VatWritePlan {
 
 interface VatWriteOperations {
   read(): Promise<VatWriteState>;
-  beforeWrite(): void;
+  beforeWrite(baselineFingerprint: string): void;
   writeRow(row: VatRowSnapshot): Promise<void>;
   writeMetadata(): Promise<void>;
   syncPayment(expected: {
@@ -64,8 +97,12 @@ function assertEligible(payment: Bitrix24PaymentScheduleSyncResult, dealId: numb
   const decision = payment.decision;
   if (payment.dealId !== dealId || payment.skippedOutsideSalesPipeline ||
       payment.skippedChangedBeforeWrite || !decision ||
+      payment.webhookSafety !== "ready" || payment.managedSchedule !== true ||
       !["needs_update", "up_to_date"].includes(decision.action)) {
-    throw new Error("VAT_WRITE_BLOCKED: " + (decision?.action ?? "outside_sales_or_changed"));
+    const reason = payment.webhookSafety && payment.webhookSafety !== "ready"
+      ? payment.webhookSafety : payment.managedSchedule !== true
+        ? "unregistered_or_unverified" : decision?.action ?? "outside_sales_or_changed";
+    throw new Error("VAT_WRITE_BLOCKED: " + reason);
   }
   return decision;
 }
@@ -92,6 +129,13 @@ export async function runVerifiedVatWrite(plan: VatWritePlan, ops: VatWriteOpera
   let metadata = plan.originalMetadata;
   const initial = await ops.read();
   const baseline = assertEligible(initial.payment, plan.dealId);
+  const baselineFingerprint = expectedScheduleFingerprint(baseline);
+  if (baseline.action !== "up_to_date" || !baselineFingerprint ||
+      initial.registryFingerprint !== baselineFingerprint ||
+      initial.scheduleFingerprint !== baselineFingerprint) {
+    throw new Error("VAT_MANAGED_BASELINE_UNVERIFIED");
+  }
+  let expectedFingerprint = baselineFingerprint;
   const categoryId = initial.payment.categoryId;
   const stageId = baseline.stage.statusId;
 
@@ -101,6 +145,8 @@ export async function runVerifiedVatWrite(plan: VatWritePlan, ops: VatWriteOpera
         decision.stage.statusId !== stageId ||
         decision.currency !== plan.currency ||
         !sameMoney(decision.totalGross, total(rows)) ||
+        state.registryFingerprint !== expectedFingerprint ||
+        state.scheduleFingerprint !== expectedFingerprint ||
         rowSignature(state.rows) !== rowSignature(rows) ||
         metadataSignature(state.metadata) !== metadataSignature(metadata)) {
       throw new Error("VAT_STATE_CHANGED_OR_UNVERIFIED");
@@ -108,7 +154,7 @@ export async function runVerifiedVatWrite(plan: VatWritePlan, ops: VatWriteOpera
   }
 
   assertState(initial);
-  ops.beforeWrite(); // Durable pending report must exist before any CRM mutation.
+  ops.beforeWrite(baselineFingerprint); // Durable pending report must exist before any CRM mutation.
   for (let i = 0; i < rows.length; i++) {
     const target = plan.targetRows[i];
     if (rowSignature([rows[i]]) === rowSignature([target])) continue;
@@ -131,6 +177,9 @@ export async function runVerifiedVatWrite(plan: VatWritePlan, ops: VatWriteOpera
       (decision.action !== "up_to_date" && !result.applied)) {
     throw new Error("VAT_PAYMENT_WRITE_UNVERIFIED");
   }
+  const targetFingerprint = expectedScheduleFingerprint(decision);
+  if (!targetFingerprint) throw new Error("VAT_MANAGED_TARGET_UNVERIFIED");
+  expectedFingerprint = targetFingerprint;
   const final = await ops.read();
   assertState(final);
   if (final.payment.decision?.action !== "up_to_date") {
